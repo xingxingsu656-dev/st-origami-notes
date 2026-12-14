@@ -257,12 +257,57 @@
         showToast(`✨ 已提取「${author}」纯正文存入回忆`);
     }
 
+    let lastEditTarget = null, lastEditFrame = null;
+    function isEditableEl(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.closest && el.closest('#panel, #prev, #st-feb-diy')) return false;
+        if (el.tagName === 'TEXTAREA') return !el.disabled && !el.readOnly;
+        if (el.tagName === 'INPUT') {
+            const tp = (el.type || 'text').toLowerCase();
+            return !['button', 'submit', 'checkbox', 'radio', 'file', 'color', 'range', 'hidden'].includes(tp) && !el.disabled && !el.readOnly;
+        }
+        return !!el.isContentEditable;
+    }
+    document.addEventListener('focusin', e => {
+        if (isEditableEl(e.target)) { lastEditTarget = e.target; lastEditFrame = null; }
+    }, true);
+    window.addEventListener('blur', () => {
+        const ae = document.activeElement;
+        if (ae && ae.tagName === 'IFRAME') { lastEditFrame = ae; lastEditTarget = null; }
+    });
+
     function ins(c) {
-        const t = document.getElementById('send_textarea');
+        let t = (lastEditTarget && lastEditTarget.isConnected) ? lastEditTarget : null;
+        if (!t && lastEditFrame && lastEditFrame.isConnected) {
+            try {
+                const doc = lastEditFrame.contentDocument;
+                if (doc) {
+                    t = isEditableEl(doc.activeElement) ? doc.activeElement : doc.querySelector('textarea, input[type="text"], input:not([type]), [contenteditable="true"]');
+                }
+            } catch (e) {
+                if (navigator.clipboard?.writeText) {
+                    navigator.clipboard.writeText(c).then(() => showToast('📋 小手机为隔离框，已复制到剪贴板，长按粘贴即可')).catch(() => {});
+                }
+                return;
+            }
+        }
+        if (!t) t = document.getElementById('send_textarea');
         if (!t) return;
+        if (t.isContentEditable) {
+            t.focus();
+            const doc = t.ownerDocument;
+            if (!doc.execCommand || !doc.execCommand('insertText', false, c)) t.textContent = (t.textContent || '') + c;
+            t.dispatchEvent(new Event('input', { bubbles: true }));
+            return;
+        }
         const st = t.selectionStart ?? t.value.length, en = t.selectionEnd ?? t.value.length, v = t.value;
-        t.value = v.slice(0, st) + c + v.slice(en);
-        t.selectionStart = t.selectionEnd = st + c.length;
+        const nextVal = v.slice(0, st) + c + v.slice(en);
+        const win = t.ownerDocument.defaultView || window;
+        const proto = t.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(t, nextVal);
+        else t.value = nextVal;
+        try { t.selectionStart = t.selectionEnd = st + c.length; } catch (e) {}
         t.dispatchEvent(new Event('input', { bubbles: true }));
         t.dispatchEvent(new Event('change', { bubbles: true }));
         t.focus();
