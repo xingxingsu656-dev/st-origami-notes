@@ -172,7 +172,7 @@
         for (const el of candidates) {
             if (el.closest('details, pre, code, table')) continue;
             const rect = el.getBoundingClientRect();
-            if (rect.width < 170 || rect.width > 420 || rect.height < 180) continue;
+            if (rect.width < 150 || rect.width > 440 || rect.height < 140) continue;
             let cs;
             try { cs = window.getComputedStyle(el); } catch (e) { continue; }
             if (cs.display === 'none' || cs.visibility === 'hidden') continue;
@@ -180,17 +180,16 @@
             const bWidth = parseFloat(cs.borderTopWidth) || 0;
             const hasBg = (cs.backgroundImage && cs.backgroundImage !== 'none') || (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent');
             const hasInput = !!el.querySelector('input, textarea, [contenteditable="true"], [placeholder]');
-            const hasMsgs = el.querySelectorAll('img, [class*="msg"], [class*="chat"], [class*="bubble"], [class*="message"]').length >= 2;
+            const hasMsgs = el.querySelectorAll('img, [class*="msg"], [class*="chat"], [class*="bubble"], [class*="message"], [class*="phone"], [class*="wechat"], [class*="line"]').length >= 1;
             const hasTime = /\b\d{1,2}:\d{2}\b/.test(el.innerText || '');
-            if (!hasBg && radius < 14 && bWidth < 2) continue;
             let score = 0;
-            if (radius >= 16) score += 3;
-            if (bWidth >= 2) score += 2;
-            if (hasBg) score += 2;
+            if (radius >= 10) score += 2;
+            if (bWidth >= 1.5) score += 2;
+            if (hasBg) score += 1;
             if (hasInput) score += 3;
             if (hasMsgs) score += 2;
             if (hasTime) score += 2;
-            if (score >= 5 && score >= bestScore) { bestScore = score; best = el; }
+            if (score >= 3 && score >= bestScore) { bestScore = score; best = el; }
         }
         return best;
     }
