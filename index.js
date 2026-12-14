@@ -147,10 +147,11 @@
     function getImgSrc(text) {
         if (!text) return '';
         const t = text.trim();
-        const md = t.match(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/i);
-        if (md) return md[1];
-        const html = t.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/i);
-        return html ? html[1] : t;
+        const url = t.match(/https?:\/\/[^\s"'<>)\]]+/i);
+        if (url) return url[0];
+        const shortFile = t.match(/([a-z0-9_-]{4,20}\.(?:jpg|jpeg|png|gif|webp))/i);
+        if (shortFile) return 'https://files.catbox.moe/' + shortFile[1];
+        return t;
     }
 
     function extractVisibleStoryText(mesEl) {
