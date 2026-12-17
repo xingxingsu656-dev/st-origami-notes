@@ -1101,55 +1101,80 @@
                 await new Promise(r => setTimeout(r, 80));
             }
 
-            // 自动限制总画布高度，超长时分段渲染再无缝拼成一张 PNG
-            const MAX_CANVAS_H = 10000;
-            const safeScale = fullH * 2 <= MAX_CANVAS_H ? 2 : Math.max(0.75, Math.min(2, MAX_CANVAS_H / fullH));
-            const SLICE_H = 2200;
-            let outCanvas = null;
+            // 尽量保持 2 倍高清（宽 780px），最高放宽到 30000px；浏览器撑不住时自动降一档到 16000px
+            const SLICE_H = 2000;
+            const capsToTry = [30000, 16000];
+            let blob = null, dataUrl = '', outW = 0, outH = 0;
 
-            if (fullH <= 2600) {
-                outCanvas = await window.html2canvas(targetBody, {
-                    useCORS: true, allowTaint: false, backgroundColor: '#14161e',
-                    scale: safeScale, width: 390, height: fullH, windowWidth: 390, windowHeight: fullH, scrollX: 0, scrollY: 0
-                });
-            } else {
-                outCanvas = document.createElement('canvas');
-                outCanvas.width = Math.round(390 * safeScale);
-                outCanvas.height = Math.round(fullH * safeScale);
-                const outCtx = outCanvas.getContext('2d');
-                outCtx.fillStyle = '#14161e';
-                outCtx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+            for (const maxH of capsToTry) {
+                const safeScale = fullH * 2 <= maxH ? 2 : Math.max(1, Math.min(2, maxH / fullH));
+                const tryW = Math.round(390 * safeScale);
+                const tryH = Math.round(fullH * safeScale);
+                let outCanvas = null;
+                try {
+                    outCanvas = document.createElement('canvas');
+                    outCanvas.width = tryW;
+                    outCanvas.height = tryH;
+                    const outCtx = outCanvas.getContext('2d');
+                    if (!outCtx) throw new Error('no 2d context');
+                    outCtx.fillStyle = '#14161e';
+                    outCtx.fillRect(0, 0, tryW, tryH);
 
-                const totalSlices = Math.ceil(fullH / SLICE_H);
-                for (let idx = 0; idx < totalSlices; idx++) {
-                    const sliceY = idx * SLICE_H;
-                    const curH = Math.min(SLICE_H, fullH - sliceY);
-                    showToast(`正在生成长截屏 (${idx + 1}/${totalSlices})…`);
-                    const chunk = await window.html2canvas(targetBody, {
-                        useCORS: true, allowTaint: false, backgroundColor: '#14161e',
-                        scale: safeScale, x: 0, y: sliceY, width: 390, height: curH,
-                        windowWidth: 390, windowHeight: fullH, scrollX: 0, scrollY: 0
+                    if (fullH <= 2600) {
+                        const single = await window.html2canvas(targetBody, {
+                            useCORS: true, allowTaint: false, backgroundColor: '#14161e',
+                            scale: safeScale, width: 390, height: fullH, windowWidth: 390, windowHeight: fullH, scrollX: 0, scrollY: 0
+                        });
+                        outCtx.drawImage(single, 0, 0, tryW, tryH);
+                        single.width = 0; single.height = 0;
+                    } else {
+                        const totalSlices = Math.ceil(fullH / SLICE_H);
+                        for (let idx = 0; idx < totalSlices; idx++) {
+                            const sliceY = idx * SLICE_H;
+                            const curH = Math.min(SLICE_H, fullH - sliceY);
+                            showToast(`正在生成高清长截屏 (${idx + 1}/${totalSlices})…`);
+                            const chunk = await window.html2canvas(targetBody, {
+                                useCORS: true, allowTaint: false, backgroundColor: '#14161e',
+                                scale: safeScale, x: 0, y: sliceY, width: 390, height: curH,
+                                windowWidth: 390, windowHeight: fullH, scrollX: 0, scrollY: 0
+                            });
+                            const destY = Math.round(sliceY * safeScale);
+                            const destH = Math.max(1, Math.min(tryH - destY, Math.round((sliceY + curH) * safeScale) - destY));
+                            outCtx.drawImage(chunk, 0, destY, tryW, destH);
+                            chunk.width = 0; chunk.height = 0;
+                        }
+                    }
+
+                    const tryBlob = await new Promise(resolve => {
+                        try { outCanvas.toBlob(resolve, 'image/png'); } catch (e) { resolve(null); }
                     });
-                    const destY = Math.round(sliceY * safeScale);
-                    const destH = Math.max(1, Math.round((sliceY + curH) * safeScale) - destY);
-                    outCtx.drawImage(chunk, 0, destY, outCanvas.width, destH);
-                    chunk.width = 0; chunk.height = 0;
+                    if (tryBlob && tryBlob.size > 0) {
+                        blob = tryBlob;
+                        outW = tryW; outH = tryH;
+                        break;
+                    }
+                    let tryUrl = '';
+                    try { tryUrl = outCanvas.toDataURL('image/png'); } catch (e) {}
+                    if (tryUrl && tryUrl.length > 100) {
+                        dataUrl = tryUrl;
+                        outW = tryW; outH = tryH;
+                        break;
+                    }
+                } catch (capErr) {
+                    console.warn(`[折纸集] maxH=${maxH} 导出失败，尝试降档:`, capErr);
+                } finally {
+                    if (outCanvas) { outCanvas.width = 0; outCanvas.height = 0; }
                 }
             }
 
-            const blob = await new Promise(resolve => {
-                try { outCanvas.toBlob(resolve, 'image/png'); } catch (e) { resolve(null); }
-            });
-            let dataUrl = '';
-            try { dataUrl = outCanvas.toDataURL('image/png'); } catch (e) {}
             const dlUrl = blob ? URL.createObjectURL(blob) : dataUrl;
-            const prevSrc = dataUrl || dlUrl;
+            const prevSrc = dlUrl;
             if (!prevSrc) throw new Error('export empty');
-            outCanvas.width = 0; outCanvas.height = 0;
+            const szTxt = blob ? `${(blob.size / (1024 * 1024)).toFixed(1)} MB` : '';
 
             const modal = document.getElementById('st-feb-diy');
             if (modal) {
-                modal.innerHTML = `<div class="diy-box"><div class="diy-hd"><button class="feb-btn" id="diy-back" style="font-size:12px;padding:5px 10px;">← 返回</button><span>小手机高清长截屏</span><button class="feb-btn danger" id="diy-close" style="font-size:12px;padding:5px 10px;">× 关闭</button></div><div class="diy-preview-wrap" style="flex:1 1 auto!important;height:auto!important;"><img src="${prevSrc}" alt="小手机聊天长截屏" /><div class="diy-tip">上下滑动查看完整长截屏，长按图片直接存相册</div></div><div class="diy-ft"><button class="feb-btn" id="diy-close-b" style="padding:6px 12px;">← 返回</button><button class="feb-btn on" id="diy-download" style="padding:6px 14px;">下载高清 PNG</button></div></div>`;
+                modal.innerHTML = `<div class="diy-box"><div class="diy-hd"><button class="feb-btn" id="diy-back" style="font-size:12px;padding:5px 10px;">← 返回</button><span>小手机高清长截屏</span><button class="feb-btn danger" id="diy-close" style="font-size:12px;padding:5px 10px;">× 关闭</button></div><div class="diy-preview-wrap" style="flex:1 1 auto!important;height:auto!important;"><img src="${prevSrc}" alt="小手机聊天长截屏" /><div class="diy-tip">分辨率 ${outW}×${outH}px${szTxt ? ` · ${szTxt}` : ''}，上下滑动查看，长按或点下方下载</div></div><div class="diy-ft"><button class="feb-btn" id="diy-close-b" style="padding:6px 12px;">← 返回</button><button class="feb-btn on" id="diy-download" style="padding:6px 14px;">下载高清 PNG</button></div></div>`;
                 const closeDiy = () => {
                     modal.classList.remove('open');
                     if (blob && dlUrl) setTimeout(() => URL.revokeObjectURL(dlUrl), 15000);
@@ -1165,8 +1190,9 @@
                 };
                 modal.classList.add('open');
             }
-            if (keptOnline > 0) showToast(`长截屏已生成（${keptOnline}张外链跨域受限，可改用「存网页」）`);
-            else showToast('长截屏已生成');
+            const infoStr = `${outW}×${outH}px${szTxt ? ` · ${szTxt}` : ''}`;
+            if (keptOnline > 0) showToast(`长截屏已生成（${infoStr}，${keptOnline}张外链受限）`);
+            else showToast(`长截屏已生成（${infoStr}）`);
         } catch (err) {
             console.error('[折纸集] 长截屏失败:', err);
             showToast('长截屏导出受限，可试试旁边的「存网页」');
