@@ -924,7 +924,7 @@
 
     async function exportRenderedPhoneImage(phoneHtml) {
         if (!phoneHtml) return;
-        showToast('正在生成长截屏');
+        showToast('正在生成长截屏…');
         let docHtml = String(phoneHtml);
         const expandCss = `<style>*,*::before,*::after{animation:none!important;transition:none!important;mask-image:none!important;-webkit-mask-image:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}html,body{margin:0!important;padding:12px!important;width:390px!important;height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important;background:#14161e!important}body{display:flex!important;flex-direction:column!important;align-items:center!important}</style>`;
         if (/<\/head>/i.test(docHtml)) docHtml = docHtml.replace(/<\/head>/i, expandCss + '</head>');
@@ -935,7 +935,13 @@
         ifr.style.cssText = 'position:fixed;left:-9999px;top:0;width:390px;height:200px;border:none;z-index:-1;';
         document.body.appendChild(ifr);
         try {
-            await new Promise(resolve => { ifr.onload = () => setTimeout(resolve, 400); ifr.srcdoc = docHtml; setTimeout(resolve, 1400); });
+            await new Promise(resolve => {
+                let done = false;
+                const finish = () => { if (!done) { done = true; resolve(); } };
+                ifr.onload = () => setTimeout(finish, 300);
+                ifr.srcdoc = docHtml;
+                setTimeout(finish, 1400);
+            });
             if (!window.html2canvas) {
                 await new Promise((resolve, reject) => {
                     const sc = document.createElement('script');
@@ -945,12 +951,116 @@
             }
             const idoc = ifr.contentDocument, iwin = ifr.contentWindow, targetBody = idoc?.body;
             if (!targetBody) throw new Error('no body');
+
+            // 提前把允许跨域的图片和背景图内嵌进来，避免导出超时或丢图
+            const normUrl = (u) => {
+                let x = String(u || '').trim();
+                if (!x || /^data:/i.test(x) || /^blob:/i.test(x) || x.startsWith('#')) return '';
+                if (x.startsWith('//')) x = 'https:' + x;
+                return /^https?:\/\//i.test(x) ? x : '';
+            };
+            const makeCssUrlRe = () => /url\(\s*(['"]?)(https?:\/\/[^'")\s]+|\/\/[^'")\s]+)\1\s*\)/gi;
+            const collectUrls = (txt, set) => {
+                const re = makeCssUrlRe();
+                let m;
+                while ((m = re.exec(String(txt || ''))) !== null) {
+                    const nu = normUrl(m[2]);
+                    if (nu) set.add(nu);
+                }
+            };
+            const urlSet = new Set();
+            idoc.querySelectorAll('img[src]').forEach(img => {
+                const nu = normUrl(img.getAttribute('src'));
+                if (nu) urlSet.add(nu);
+            });
+            idoc.querySelectorAll('[style]').forEach(el => collectUrls(el.getAttribute('style'), urlSet));
+            idoc.querySelectorAll('style').forEach(st => collectUrls(st.textContent, urlSet));
+
+            const urlCache = new Map();
+            let keptOnline = 0;
+            const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
+                const fr = new FileReader();
+                fr.onload = () => resolve(fr.result);
+                fr.onerror = () => reject(fr.error || new Error('read failed'));
+                fr.readAsDataURL(blob);
+            });
+            const urlList = Array.from(urlSet);
+            let cursor = 0;
+            const workers = Array.from({ length: Math.min(4, urlList.length) }, async () => {
+                while (cursor < urlList.length) {
+                    const u = urlList[cursor++];
+                    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+                    const timer = setTimeout(() => ac?.abort(), 8000);
+                    try {
+                        const res = await fetch(u, { mode: 'cors', credentials: 'omit', signal: ac?.signal });
+                        if (!res.ok) throw new Error('HTTP ' + res.status);
+                        const blob = await res.blob();
+                        if (!blob || !blob.size) throw new Error('empty');
+                        if (blob.type && !/^image\//i.test(blob.type) && !/\.(jpg|jpeg|png|gif|webp|apng|avif|svg)(\?|$)/i.test(u)) {
+                            throw new Error('not image');
+                        }
+                        if (blob.size > 10 * 1024 * 1024) {
+                            keptOnline++;
+                            urlCache.set(u, null);
+                            continue;
+                        }
+                        urlCache.set(u, await blobToDataUrl(blob));
+                    } catch (e) {
+                        keptOnline++;
+                        urlCache.set(u, null);
+                    } finally {
+                        clearTimeout(timer);
+                    }
+                }
+            });
+            if (urlList.length > 0) await Promise.all(workers);
+
+            const replaceCssUrls = (cssTxt) => String(cssTxt || '').replace(makeCssUrlRe(), (full, q, rawU) => {
+                const nu = normUrl(rawU);
+                const dataUrl = nu ? urlCache.get(nu) : null;
+                return dataUrl ? `url('${dataUrl}')` : full;
+            });
+            idoc.querySelectorAll('[style]').forEach(el => {
+                const oldSt = el.getAttribute('style');
+                const newSt = replaceCssUrls(oldSt);
+                if (newSt !== oldSt) el.setAttribute('style', newSt);
+            });
+            idoc.querySelectorAll('style').forEach(st => {
+                const oldTxt = st.textContent;
+                const newTxt = replaceCssUrls(oldTxt);
+                if (newTxt !== oldTxt) st.textContent = newTxt;
+            });
+            idoc.querySelectorAll('img[src]').forEach(img => {
+                const nu = normUrl(img.getAttribute('src'));
+                if (!nu) return;
+                const dataUrl = urlCache.get(nu);
+                if (dataUrl) {
+                    img.setAttribute('src', dataUrl);
+                    img.removeAttribute('srcset');
+                } else {
+                    img.setAttribute('referrerpolicy', 'no-referrer');
+                }
+            });
+
+            const allImgs = Array.from(idoc.querySelectorAll('img'));
+            if (allImgs.length > 0) {
+                await Promise.all(allImgs.map(img => new Promise(resolve => {
+                    if (img.complete) return resolve();
+                    const t = setTimeout(resolve, 1500);
+                    const done = () => { clearTimeout(t); resolve(); };
+                    img.addEventListener('load', done, { once: true });
+                    img.addEventListener('error', done, { once: true });
+                })));
+            }
+
+            // 展开滚动容器、修正透明度与固定背景
             const keepBoxTags = new Set(['IMG', 'SVG', 'PATH', 'CIRCLE', 'RECT', 'LINE', 'POLYLINE', 'POLYGON', 'HR', 'BR']);
             targetBody.querySelectorAll('*').forEach(el => {
                 try {
                     const cs = iwin.getComputedStyle(el);
                     if (parseFloat(cs.opacity) < 0.96 && (el.innerText?.trim().length > 0 || el.querySelector('img') || el.tagName === 'IMG')) el.style.setProperty('opacity', '1', 'important');
                     if (cs.backgroundColor === 'rgba(255, 255, 255, 0.7)' || cs.backgroundColor === 'rgba(255, 255, 255, 0.75)' || cs.backgroundColor === 'rgba(255, 255, 255, 0.8)') el.style.setProperty('background-color', 'rgba(255, 255, 255, 0.94)', 'important');
+                    if (cs.backgroundAttachment === 'fixed') el.style.setProperty('background-attachment', 'scroll', 'important');
                     if (!keepBoxTags.has(el.tagName) && (el.children.length > 0 || (el.textContent || '').trim().length > 0 || el.scrollHeight > el.clientHeight + 2)) {
                         el.style.setProperty('height', 'auto', 'important'); el.style.setProperty('min-height', '0', 'important'); el.style.setProperty('max-height', 'none', 'important');
                         el.style.setProperty('aspect-ratio', 'auto', 'important'); el.style.setProperty('overflow', 'visible', 'important'); el.style.setProperty('overflow-y', 'visible', 'important');
@@ -959,22 +1069,110 @@
                 } catch (e) {}
             });
             await new Promise(r => setTimeout(r, 200));
+
             let maxBottom = Math.max(targetBody.scrollHeight, idoc.documentElement?.scrollHeight || 0);
-            targetBody.querySelectorAll('*').forEach(el => { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0 && r.bottom > maxBottom) maxBottom = Math.ceil(r.bottom); });
+            targetBody.querySelectorAll('*').forEach(el => {
+                const r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0 && r.bottom > maxBottom) maxBottom = Math.ceil(r.bottom);
+            });
             const fullH = Math.max(maxBottom + 32, 300);
             ifr.style.height = fullH + 'px';
             await new Promise(r => setTimeout(r, 160));
-            const canvas = await window.html2canvas(targetBody, { useCORS: true, allowTaint: true, backgroundColor: '#14161e', scale: 2, width: 390, height: fullH, windowWidth: 390, windowHeight: fullH, scrollX: 0, scrollY: 0 });
-            const dataUrl = canvas.toDataURL('image/png');
+
+            // 仅在长聊天时把 cover / no-repeat 背景改为纵向平铺，短聊天维持原样
+            if (fullH > 1600) {
+                [idoc.documentElement, targetBody, ...targetBody.querySelectorAll('*')].forEach(el => {
+                    if (!el) return;
+                    try {
+                        const cs = iwin.getComputedStyle(el);
+                        if (cs.backgroundImage && cs.backgroundImage.includes('url(')) {
+                            const r = el.getBoundingClientRect();
+                            if (r.height > 1200 || el === targetBody) {
+                                el.style.setProperty('background-attachment', 'scroll', 'important');
+                                if (cs.backgroundSize === 'cover' || cs.backgroundRepeat === 'no-repeat' || cs.backgroundRepeat === 'no-repeat no-repeat') {
+                                    el.style.setProperty('background-size', '100% auto', 'important');
+                                    el.style.setProperty('background-repeat', 'repeat-y', 'important');
+                                    el.style.setProperty('background-position', 'top center', 'important');
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                });
+                await new Promise(r => setTimeout(r, 80));
+            }
+
+            // 自动限制总画布高度，超长时分段渲染再无缝拼成一张 PNG
+            const MAX_CANVAS_H = 10000;
+            const safeScale = fullH * 2 <= MAX_CANVAS_H ? 2 : Math.max(0.75, Math.min(2, MAX_CANVAS_H / fullH));
+            const SLICE_H = 2200;
+            let outCanvas = null;
+
+            if (fullH <= 2600) {
+                outCanvas = await window.html2canvas(targetBody, {
+                    useCORS: true, allowTaint: false, backgroundColor: '#14161e',
+                    scale: safeScale, width: 390, height: fullH, windowWidth: 390, windowHeight: fullH, scrollX: 0, scrollY: 0
+                });
+            } else {
+                outCanvas = document.createElement('canvas');
+                outCanvas.width = Math.round(390 * safeScale);
+                outCanvas.height = Math.round(fullH * safeScale);
+                const outCtx = outCanvas.getContext('2d');
+                outCtx.fillStyle = '#14161e';
+                outCtx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+
+                const totalSlices = Math.ceil(fullH / SLICE_H);
+                for (let idx = 0; idx < totalSlices; idx++) {
+                    const sliceY = idx * SLICE_H;
+                    const curH = Math.min(SLICE_H, fullH - sliceY);
+                    showToast(`正在生成长截屏 (${idx + 1}/${totalSlices})…`);
+                    const chunk = await window.html2canvas(targetBody, {
+                        useCORS: true, allowTaint: false, backgroundColor: '#14161e',
+                        scale: safeScale, x: 0, y: sliceY, width: 390, height: curH,
+                        windowWidth: 390, windowHeight: fullH, scrollX: 0, scrollY: 0
+                    });
+                    const destY = Math.round(sliceY * safeScale);
+                    const destH = Math.max(1, Math.round((sliceY + curH) * safeScale) - destY);
+                    outCtx.drawImage(chunk, 0, destY, outCanvas.width, destH);
+                    chunk.width = 0; chunk.height = 0;
+                }
+            }
+
+            const blob = await new Promise(resolve => {
+                try { outCanvas.toBlob(resolve, 'image/png'); } catch (e) { resolve(null); }
+            });
+            let dataUrl = '';
+            try { dataUrl = outCanvas.toDataURL('image/png'); } catch (e) {}
+            const dlUrl = blob ? URL.createObjectURL(blob) : dataUrl;
+            const prevSrc = dataUrl || dlUrl;
+            if (!prevSrc) throw new Error('export empty');
+            outCanvas.width = 0; outCanvas.height = 0;
+
             const modal = document.getElementById('st-feb-diy');
             if (modal) {
-                modal.innerHTML = `<div class="diy-box"><div class="diy-hd"><button class="feb-btn" id="diy-back" style="font-size:12px;padding:5px 10px;">← 返回</button><span>小手机高清长截屏</span><button class="feb-btn danger" id="diy-close" style="font-size:12px;padding:5px 10px;">× 关闭</button></div><div class="diy-preview-wrap" style="flex:1 1 auto!important;height:auto!important;"><img src="${dataUrl}" alt="小手机聊天长截屏" /><div class="diy-tip">上下滑动查看完整长截屏，长按图片直接存相册</div></div><div class="diy-ft"><button class="feb-btn" id="diy-close-b" style="padding:6px 12px;">← 返回</button><button class="feb-btn on" id="diy-download" style="padding:6px 14px;">下载高清 PNG</button></div></div>`;
-                const closeDiy = () => modal.classList.remove('open');
+                modal.innerHTML = `<div class="diy-box"><div class="diy-hd"><button class="feb-btn" id="diy-back" style="font-size:12px;padding:5px 10px;">← 返回</button><span>小手机高清长截屏</span><button class="feb-btn danger" id="diy-close" style="font-size:12px;padding:5px 10px;">× 关闭</button></div><div class="diy-preview-wrap" style="flex:1 1 auto!important;height:auto!important;"><img src="${prevSrc}" alt="小手机聊天长截屏" /><div class="diy-tip">上下滑动查看完整长截屏，长按图片直接存相册</div></div><div class="diy-ft"><button class="feb-btn" id="diy-close-b" style="padding:6px 12px;">← 返回</button><button class="feb-btn on" id="diy-download" style="padding:6px 14px;">下载高清 PNG</button></div></div>`;
+                const closeDiy = () => {
+                    modal.classList.remove('open');
+                    if (blob && dlUrl) setTimeout(() => URL.revokeObjectURL(dlUrl), 15000);
+                };
                 modal.querySelector('#diy-back').onclick = closeDiy; modal.querySelector('#diy-close').onclick = closeDiy; modal.querySelector('#diy-close-b').onclick = closeDiy;
-                modal.querySelector('#diy-download').onclick = () => { const a = document.createElement('a'); a.href = dataUrl; a.download = `phone-longshot-${Date.now()}.png`; a.click(); };
+                modal.querySelector('#diy-download').onclick = () => {
+                    const a = document.createElement('a');
+                    a.href = dlUrl;
+                    a.download = `phone-longshot-${Date.now()}.png`;
+                    document.body.appendChild(a);
+                    a.click();
+                    setTimeout(() => a.remove(), 500);
+                };
                 modal.classList.add('open');
             }
-        } catch (err) { showToast('长截屏导出受限'); } finally { ifr.remove(); }
+            if (keptOnline > 0) showToast(`长截屏已生成（${keptOnline}张外链跨域受限，可改用「存网页」）`);
+            else showToast('长截屏已生成');
+        } catch (err) {
+            console.error('[折纸集] 长截屏失败:', err);
+            showToast('长截屏导出受限，可试试旁边的「存网页」');
+        } finally {
+            ifr.remove();
+        }
     }
 // === 第6段结束 ===
 // === 第7段开始 ===
@@ -1212,6 +1410,9 @@
     }
 // === 第7段结束 ===
 // === 第8段开始 ===
+    const ICON_HTML_FILE = (sz = 12) => svgIcon(`<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6"/><polyline points="9 15 12 18 15 15"/>`, sz);
+    const ICON_EYE_OFF = (sz = 13) => svgIcon(`<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>`, sz);
+
     function openDiyModal(item) {
         const modal = document.getElementById('st-feb-diy');
         if (!modal || !item) return;
@@ -1373,8 +1574,7 @@
         };
         refreshDiy(); modal.classList.add('open');
     }
-
-    function openItemPreview(it) {
+function openItemPreview(it) {
         if (!it) return;
         pc = it.content || ''; prevItem = it;
         const prevT = document.getElementById('prev-t'), prevPhone = document.getElementById('prev-phone-wrap');
@@ -1385,6 +1585,7 @@
         }
         ['prev-diy', 'prev-i', 'prev-copy'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = pc ? 'inline-flex' : 'none'; });
         const pImg = document.getElementById('prev-phone-img'); if (pImg) pImg.style.display = it.phoneHtml ? 'inline-flex' : 'none';
+        const pHtml = document.getElementById('prev-phone-html'); if (pHtml) pHtml.style.display = it.phoneHtml ? 'inline-flex' : 'none';
         document.getElementById('prev')?.classList.add('open');
     }
 
@@ -1594,8 +1795,182 @@ function openSkinModal() {
         delete item.delTime;
         s.items.unshift(item);
     }
+async function exportPhoneHtmlPacked(rawHtml, itemMeta) {
+        const raw = String(rawHtml || '').trim();
+        if (!raw) { showToast('没有可导出的内容'); return; }
+        showToast('正在打包图片和动图，请稍候…');
 
-    function init() {
+        const titleParts = [itemMeta?.author, itemMeta?.floor, itemMeta?.label || itemMeta?.title || '小手机聊天'].filter(Boolean);
+        const safeTitle = titleParts.join(' ').replace(/\s+/g, ' ').trim() || '小手机聊天记录';
+        const hasDoc = /<!doctype|<html[\s>]/i.test(raw);
+        const wrapped = hasDoc
+            ? raw
+            : '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5"><title>' + esc(safeTitle) + '</title><style>*{box-sizing:border-box;}html,body{margin:0;padding:0;min-height:100%;background:#14161c;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;}body{display:flex;justify-content:center;align-items:flex-start;padding:12px 8px 28px;}.pk-phone-stage{width:100%;max-width:440px;}.pk-phone-stage img{max-width:100%;}</style></head><body><div class="pk-phone-stage">' + raw + '</div></body></html>';
+
+        const doc = new DOMParser().parseFromString(wrapped, 'text/html');
+        if (!doc.head.querySelector('meta[charset]')) {
+            const m = doc.createElement('meta'); m.setAttribute('charset', 'UTF-8'); doc.head.prepend(m);
+        }
+        if (!doc.head.querySelector('meta[name="viewport"]')) {
+            const m = doc.createElement('meta'); m.setAttribute('name', 'viewport'); m.setAttribute('content', 'width=device-width,initial-scale=1,maximum-scale=5'); doc.head.appendChild(m);
+        }
+        if (!doc.title) doc.title = safeTitle;
+        if (hasDoc && !doc.head.querySelector('#ori-export-fix')) {
+            const fixSt = doc.createElement('style');
+            fixSt.id = 'ori-export-fix';
+            fixSt.textContent = 'html{background:#14161c;}body{margin:0 auto!important;min-height:100dvh;max-width:440px;display:flex;flex-direction:column;align-items:center;padding:10px 6px 24px;box-sizing:border-box;overflow-x:hidden;-webkit-overflow-scrolling:touch;}body>*{max-width:100%!important;}';
+            doc.head.appendChild(fixSt);
+        }
+
+        const normUrl = (u) => {
+            let x = String(u || '').trim();
+            if (!x || /^data:/i.test(x) || /^blob:/i.test(x) || x.startsWith('#')) return '';
+            if (x.startsWith('//')) x = 'https:' + x;
+            return /^https?:\/\//i.test(x) ? x : '';
+        };
+        const cssUrlPattern = 'url\\(\\s*([\'"]?)(https?:\\/\\/[^\'"\\)\\s]+|\\/\\/[^\'"\\)\\s]+)\\1\\s*\\)';
+        const collectCssUrls = (text, set) => {
+            const re = new RegExp(cssUrlPattern, 'gi');
+            let m;
+            while ((m = re.exec(String(text || ''))) !== null) {
+                const nu = normUrl(m[2]);
+                if (nu) set.add(nu);
+            }
+        };
+
+        const urlSet = new Set();
+        doc.querySelectorAll('img[src]').forEach(img => {
+            const nu = normUrl(img.getAttribute('src'));
+            if (nu) urlSet.add(nu);
+        });
+        doc.querySelectorAll('[style]').forEach(el => collectCssUrls(el.getAttribute('style'), urlSet));
+        doc.querySelectorAll('style').forEach(st => collectCssUrls(st.textContent, urlSet));
+
+        const MAX_SINGLE = 5 * 1024 * 1024;
+        const MAX_TOTAL = 20 * 1024 * 1024;
+        let totalRawBytes = 0, packedCount = 0, keptOnline = 0, tooBigCount = 0;
+        const urlCache = new Map();
+
+        const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(fr.result);
+            fr.onerror = () => reject(fr.error || new Error('read failed'));
+            fr.readAsDataURL(blob);
+        });
+
+        const fetchOne = async (url) => {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), 10000);
+            try {
+                const res = await fetch(url, { mode: 'cors', credentials: 'omit', signal: ac.signal });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const blob = await res.blob();
+                if (!blob || !blob.size) throw new Error('empty');
+                if (blob.type && !/^image\//i.test(blob.type) && !/\.(jpg|jpeg|png|gif|webp|apng|avif|svg)(\?|$)/i.test(url)) {
+                    throw new Error('not image');
+                }
+                if (blob.size > MAX_SINGLE || (totalRawBytes + blob.size) > MAX_TOTAL) {
+                    tooBigCount++;
+                    urlCache.set(url, null);
+                    return;
+                }
+                totalRawBytes += blob.size;
+                let dataUrl = '';
+                try {
+                    dataUrl = await blobToDataUrl(blob);
+                } catch (readErr) {
+                    totalRawBytes -= blob.size;
+                    throw readErr;
+                }
+                packedCount++;
+                urlCache.set(url, dataUrl);
+            } catch (err) {
+                keptOnline++;
+                urlCache.set(url, null);
+            } finally {
+                clearTimeout(timer);
+            }
+        };
+
+        const urlList = Array.from(urlSet);
+        let cursor = 0;
+        const workers = Array.from({ length: Math.min(4, urlList.length) }, async () => {
+            while (cursor < urlList.length) {
+                const u = urlList[cursor++];
+                await fetchOne(u);
+            }
+        });
+        await Promise.all(workers);
+
+        const replaceCssUrls = (cssText) => String(cssText || '').replace(new RegExp(cssUrlPattern, 'gi'), (full, q, rawU) => {
+            const nu = normUrl(rawU);
+            const dataUrl = nu ? urlCache.get(nu) : null;
+            return dataUrl ? `url('${dataUrl}')` : full;
+        });
+
+        doc.querySelectorAll('[style]').forEach(el => {
+            const oldSt = el.getAttribute('style');
+            const newSt = replaceCssUrls(oldSt);
+            if (newSt !== oldSt) el.setAttribute('style', newSt);
+        });
+        doc.querySelectorAll('style').forEach(st => {
+            const oldTxt = st.textContent;
+            const newTxt = replaceCssUrls(oldTxt);
+            if (newTxt !== oldTxt) st.textContent = newTxt;
+        });
+
+        // 相同图片只存一份，重复气泡通过小脚本复用，保留原动图帧且省空间
+        const firstImgMap = new Map();
+        let dupIdx = 0, hasDup = false;
+        doc.querySelectorAll('img[src]').forEach(img => {
+            const nu = normUrl(img.getAttribute('src'));
+            if (!nu) return;
+            const dataUrl = urlCache.get(nu);
+            if (dataUrl) {
+                if (!firstImgMap.has(nu)) {
+                    firstImgMap.set(nu, { key: 'k' + (dupIdx++), el: img, marked: false });
+                    img.setAttribute('src', dataUrl);
+                    img.removeAttribute('srcset');
+                } else {
+                    const info = firstImgMap.get(nu);
+                    if (!info.marked) { info.el.setAttribute('data-pk-src', info.key); info.marked = true; }
+                    img.setAttribute('data-pk-ref', info.key);
+                    img.setAttribute('referrerpolicy', 'no-referrer');
+                    hasDup = true;
+                }
+            } else {
+                img.setAttribute('referrerpolicy', 'no-referrer');
+            }
+        });
+        if (hasDup) {
+            const sc = doc.createElement('script');
+            sc.textContent = '(function(){var m={};document.querySelectorAll("img[data-pk-src]").forEach(function(e){m[e.getAttribute("data-pk-src")]=e.getAttribute("src");});document.querySelectorAll("img[data-pk-ref]").forEach(function(e){var v=m[e.getAttribute("data-pk-ref")];if(v){e.setAttribute("src",v);e.removeAttribute("srcset");}});})();';
+            doc.body.appendChild(sc);
+        }
+
+        const d = new Date();
+        const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        const cleanName = safeTitle.replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 36) || '小手机聊天记录';
+        const finalHtml = '<!DOCTYPE html>\n' + doc.documentElement.outerHTML;
+        const outBlob = new Blob([finalHtml], { type: 'text/html;charset=utf-8' });
+        const dlUrl = URL.createObjectURL(outBlob);
+        const a = document.createElement('a');
+        a.href = dlUrl;
+        a.download = `${cleanName}_${ds}.html`;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { a.remove(); URL.revokeObjectURL(dlUrl); }, 10000);
+
+        const szStr = outBlob.size >= 1024 * 1024
+            ? (outBlob.size / (1024 * 1024)).toFixed(1) + ' MB'
+            : Math.max(1, Math.round(outBlob.size / 1024)) + ' KB';
+        const onlineTotal = keptOnline + tooBigCount;
+        showToast(onlineTotal > 0
+            ? `已存网页 ${szStr}（打包${packedCount}张，${onlineTotal}张留链）`
+            : `已存网页 ${szStr}（打包${packedCount}张）`);
+    }
+function init() {
         if (document.getElementById('eye-float')) return;
         const o = document.createElement('div'); o.id = 'ov'; o.innerHTML = '<div id="panel"></div>'; document.body.appendChild(o);
         const panel = document.getElementById('panel');
@@ -1705,7 +2080,7 @@ function openSkinModal() {
         }
 
         const prev = document.createElement('div'); prev.id = 'prev';
-        prev.innerHTML = `<div id="prev-c"><div id="prev-body"><div id="prev-t"></div><div id="prev-phone-wrap" style="display:none;"></div></div><div class="f-foot"><button class="feb-btn" id="prev-x">关闭</button><button class="feb-btn" id="prev-ed">${ICON_EDIT(12)} 编辑</button><button class="feb-btn" id="prev-copy">${ICON_COPY(12)} 复制</button><button class="feb-btn on" id="prev-phone-img" style="display:none;">${ICON_PHONE(12)} 长截屏</button><button class="feb-btn" id="prev-diy">${ICON_IMG(12)} 存图</button><button class="feb-btn on" id="prev-i">${ICON_INS(12)} 填入</button></div></div>`;
+        prev.innerHTML = `<div id="prev-c"><div id="prev-body"><div id="prev-t"></div><div id="prev-phone-wrap" style="display:none;"></div></div><div class="f-foot"><button class="feb-btn" id="prev-x">关闭</button><button class="feb-btn" id="prev-ed">${ICON_EDIT(12)} 编辑</button><button class="feb-btn" id="prev-copy">${ICON_COPY(12)} 复制</button><button class="feb-btn on" id="prev-phone-img" style="display:none;">${ICON_PHONE(12)} 长截屏</button><button class="feb-btn" id="prev-phone-html" style="display:none;background:rgba(70,195,155,.26);border-color:rgba(120,235,195,.55);">${ICON_HTML_FILE(12)} 存网页</button><button class="feb-btn" id="prev-diy">${ICON_IMG(12)} 存图</button><button class="feb-btn on" id="prev-i">${ICON_INS(12)} 填入</button></div></div>`;
         document.body.appendChild(prev); isolateEvents(prev);
         const editModal = document.createElement('div'); editModal.id = 'edit-modal'; document.body.appendChild(editModal); isolateEvents(editModal);
         const diy = document.createElement('div'); diy.id = 'st-feb-diy'; document.body.appendChild(diy); isolateEvents(diy);
@@ -1761,6 +2136,27 @@ function openSkinModal() {
         document.getElementById('prev-i').onclick = () => { ins(pc); prev.classList.remove('open'); };
         document.getElementById('prev-diy').onclick = () => { prev.classList.remove('open'); if (prevItem) openDiyModal(prevItem); };
         document.getElementById('prev-phone-img').onclick = () => { prev.classList.remove('open'); if (prevItem?.phoneHtml) exportRenderedPhoneImage(prevItem.phoneHtml); };
+        const prevPhoneHtmlBtn = document.getElementById('prev-phone-html');
+        if (prevPhoneHtmlBtn) {
+            let isPackingPrev = false;
+            prevPhoneHtmlBtn.onclick = async () => {
+                if (isPackingPrev || !prevItem?.phoneHtml) return;
+                isPackingPrev = true;
+                const origHtml = prevPhoneHtmlBtn.innerHTML;
+                prevPhoneHtmlBtn.textContent = '打包中…';
+                prevPhoneHtmlBtn.style.opacity = '0.65';
+                try {
+                    await exportPhoneHtmlPacked(prevItem.phoneHtml, prevItem);
+                } catch (err) {
+                    console.error('[折纸集] 存网页失败:', err);
+                    showToast('存网页失败，请重试');
+                } finally {
+                    isPackingPrev = false;
+                    prevPhoneHtmlBtn.innerHTML = origHtml;
+                    prevPhoneHtmlBtn.style.opacity = '';
+                }
+            };
+        }
         document.getElementById('undo-b').onclick = () => {
             const targetId = lastDeletedId; if (!targetId) return; lastDeletedId = null;
             if (toastTimer) clearTimeout(toastTimer); if (countdownTimer) clearInterval(countdownTimer);
@@ -1777,6 +2173,9 @@ function openSkinModal() {
     }
 // === 第8段结束 ===
 // === 第9段开始 ===
+    let hideFloorDraft = { from: '', to: '' };
+    let isApplyingHideFloor = false;
+
     function injectWandMenu() {
         const menu = document.getElementById('extensionsMenu');
         if (!menu || document.getElementById('st-origami-wand-btn')) return;
@@ -1817,15 +2216,112 @@ function openSkinModal() {
         }
     }
 
+    function formatHiddenRanges(nums) {
+        if (!nums.length) return '';
+        const out = [];
+        let start = nums[0], prevNum = nums[0];
+        for (let i = 1; i < nums.length; i++) {
+            if (nums[i] === prevNum + 1) {
+                prevNum = nums[i];
+            } else {
+                out.push(start === prevNum ? `#${start}` : `#${start}-#${prevNum}`);
+                start = prevNum = nums[i];
+            }
+        }
+        out.push(start === prevNum ? `#${start}` : `#${start}-#${prevNum}`);
+        return out.length > 6 ? out.slice(0, 6).join(', ') + ` 等 ${out.length} 段` : out.join(', ');
+    }
+
+    function parseFloorNum(val) {
+        const trimmed = String(val ?? '').trim();
+        if (trimmed === '') return null;
+        const n = parseInt(trimmed, 10);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function getHiddenFloorIndices(chat) {
+        const hiddenIdx = [];
+        if (!Array.isArray(chat)) return hiddenIdx;
+        for (let i = 0; i < chat.length; i++) {
+            if (chat[i]?.is_system) hiddenIdx.push(i);
+        }
+        return hiddenIdx;
+    }
+
+    function refreshHideFloorUi(rootEl) {
+        const scope = rootEl || document.getElementById('panel');
+        if (!scope) return;
+        const statEl = scope.querySelector('#hide-floor-stat');
+        const listEl = scope.querySelector('#hide-floor-list');
+        const toInp = scope.querySelector('#hide-to');
+        const ctx = window.SillyTavern?.getContext?.();
+        const chat = Array.isArray(ctx?.chat) ? ctx.chat : null;
+        if (!chat || chat.length === 0) {
+            if (statEl) statEl.textContent = '未打开聊天';
+            if (listEl) listEl.style.display = 'none';
+            return;
+        }
+        const maxIdx = chat.length - 1;
+        const hiddenIdx = getHiddenFloorIndices(chat);
+        if (statEl) statEl.textContent = `共 #0~#${maxIdx}楼 · 已隐藏 ${hiddenIdx.length} 楼`;
+        if (toInp) { toInp.max = String(maxIdx); toInp.placeholder = String(maxIdx); }
+        if (listEl) {
+            if (hiddenIdx.length > 0) {
+                listEl.textContent = `已隐藏：${formatHiddenRanges(hiddenIdx)}`;
+                listEl.style.display = 'block';
+            } else {
+                listEl.textContent = '';
+                listEl.style.display = 'none';
+            }
+        }
+    }
+
+    async function runHideFloorActions(actions, makeMsg) {
+        if (isApplyingHideFloor) return;
+        const ctx = window.SillyTavern?.getContext?.();
+        const chat = Array.isArray(ctx?.chat) ? ctx.chat : null;
+        if (!chat || chat.length === 0) {
+            showToast('未打开聊天或没有楼层');
+            return;
+        }
+        const maxIdx = chat.length - 1;
+        const cardEl = document.getElementById('hide-floor-card');
+        isApplyingHideFloor = true;
+        cardEl?.querySelectorAll('button').forEach(b => { b.disabled = true; b.style.opacity = '0.55'; });
+        let changed = 0;
+        try {
+            for (const a of actions) {
+                const start = Math.max(0, Math.min(Math.min(a.lo, a.hi), maxIdx));
+                const end = Math.max(0, Math.min(Math.max(a.lo, a.hi), maxIdx));
+                for (let i = start; i <= end; i++) {
+                    if (!chat[i]) continue;
+                    if (Boolean(chat[i].is_system) !== a.hide) {
+                        chat[i].is_system = a.hide;
+                        changed++;
+                    }
+                    const mesEl = document.querySelector(`#chat .mes[mesid="${i}"]`) || document.querySelector(`.mes[mesid="${i}"]`);
+                    if (mesEl) mesEl.setAttribute('is_system', a.hide ? 'true' : 'false');
+                }
+            }
+            if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+            else if (typeof ctx.saveChatDebounced === 'function') ctx.saveChatDebounced();
+            refreshHideFloorUi();
+            showToast(makeMsg(changed, maxIdx));
+        } catch (err) {
+            console.error('[折纸集] 隐藏楼层失败:', err);
+            showToast('操作失败，请刷新后重试');
+        } finally {
+            isApplyingHideFloor = false;
+            cardEl?.querySelectorAll('button').forEach(b => { b.disabled = false; b.style.opacity = ''; });
+        }
+    }
+
     function resetAllPreserveSkin() {
         if (!confirm('确定要重置折纸集吗？\n\n这会清空所有自定义分类、条目卡片和回收站并恢复初始状态（已固定的悬浮球皮肤会完整保留）。')) return;
         const keptSkin = JSON.parse(JSON.stringify(s.floatSkin || { url: '', size: 50, borderless: true, saved: [] }));
         s.categories = [
             { id: 'cat_memory', name: '回忆', subs: [] },
-            { id: 'cat_pack', name: '楼层/摘要', subs: [
-                { id: 'sub_pack_story', name: '正文内容打包' },
-                { id: 'sub_pack_summary', name: '摘要内容打包' }
-            ] },
+            { id: 'cat_pack', name: '楼层/摘要', subs: [] },
             { id: 'cat_emoji', name: '表情包', subs: [] },
             { id: 'cat_kaomoji', name: '颜文字', subs: [] },
             { id: 'cat_cmd', name: '常用指令', subs: [] }
@@ -1833,6 +2329,7 @@ function openSkinModal() {
         s.items = [];
         s.trash = [];
         s.packProgress = {};
+        hideFloorDraft = { from: '', to: '' };
         s.activeCatId = 'cat_memory';
         s.activeSubId = '';
         s.floatSkin = keptSkin;
@@ -1849,15 +2346,17 @@ function openSkinModal() {
         if (!n || !n.trim()) return;
         const ns = { id: uid('sub'), name: n.trim() }; cat.subs.push(ns); s.activeSubId = ns.id; save(); render();
     }
-
-    function buildPackConsoleHtml() {
-        const ctx = window.SillyTavern?.getContext?.(), total = Array.isArray(ctx?.chat) ? ctx.chat.length : 0, maxIdx = Math.max(0, total - 1);
-        const lastDone = s.packProgress[getCurrentChatKey()], defStart = (typeof lastDone === 'number' && lastDone < maxIdx) ? (lastDone + 1) : Math.max(1, maxIdx - 19);
-        const lastTip = typeof lastDone === 'number' ? `上次已包至 #${lastDone}楼` : '首次打包';
-        let btnsHtml = s.activeSubId === 'sub_pack_story' ? `<button class="pack-go" id="pack-btn-story">${ICON_FILE(13)}<span>打包正文+小手机生成卡片</span></button>`
-            : (s.activeSubId === 'sub_pack_summary' ? `<button class="pack-go alt" id="pack-btn-summary">${ICON_SUMMARY(13)}<span>打包预设摘要生成卡片</span></button>`
-            : `<button class="pack-go" id="pack-btn-story">${ICON_FILE(13)}<span>打包正文+小手机生成卡片</span></button><button class="pack-go alt" id="pack-btn-summary">${ICON_SUMMARY(13)}<span>打包预设摘要生成卡片</span></button>`);
-        return `<div class="pack-card jump-card"><div class="pack-hd" style="color:#ffd166;"><span style="display:inline-flex;align-items:center;gap:5px;">${ICON_LOCATE(13)}<span>楼层直达跳转</span></span><span>${total > 0 ? `共 #0~#${maxIdx}楼` : '未打开聊天'}</span></div><div class="pack-range"><span>跳至 #</span><input class="pack-num" type="number" id="jump-floor-inp" min="0" max="${maxIdx}" placeholder="楼号"><button class="feb-btn gold" id="jump-floor-go" style="padding:4px 10px;">跳转</button><button class="feb-btn" id="jump-top">最顶 #0</button><button class="feb-btn" id="jump-mid">中间</button><button class="feb-btn" id="jump-end">最新</button></div></div><div class="pack-card"><div class="pack-hd"><span style="display:inline-flex;align-items:center;gap:5px;">${ICON_PACK(13)}<span>剧情打包生成卡片</span></span><span>${total > 0 ? `#0~#${maxIdx}楼 · ${lastTip}` : '未打开聊天'}</span></div><div class="pack-range"><span>从 #</span><input class="pack-num" type="number" id="pack-start" min="0" max="${maxIdx}" value="${defStart}"><span>到 #</span><input class="pack-num" type="number" id="pack-end" min="0" max="${maxIdx}" value="${maxIdx}"><span>楼</span></div><div class="pack-quick"><button class="feb-btn" id="pq-next">接上次进度</button><button class="feb-btn" id="pq-20">最近 20 楼</button><button class="feb-btn" id="pq-50">最近 50 楼</button></div><div class="pack-actions">${btnsHtml}</div><div class="pack-tip">点按钮先生成普通卡片；点卡片可全屏预览，点卡片上的复制图标即可送进手机剪贴板。</div></div>`;
+function buildFloorConsoleHtml() {
+        const ctx = window.SillyTavern?.getContext?.();
+        const chat = Array.isArray(ctx?.chat) ? ctx.chat : null;
+        const total = chat ? chat.length : 0;
+        const maxIdx = Math.max(0, total - 1);
+        const hiddenIdx = getHiddenFloorIndices(chat);
+        const hideStatText = total > 0 ? `共 #0~#${maxIdx}楼 · 已隐藏 ${hiddenIdx.length} 楼` : '未打开聊天';
+        const hideListHtml = hiddenIdx.length > 0
+            ? `<div id="hide-floor-list" style="font-size:11px;color:#9fc2f8;word-break:break-all;">已隐藏：${esc(formatHiddenRanges(hiddenIdx))}</div>`
+            : `<div id="hide-floor-list" style="display:none;font-size:11px;color:#9fc2f8;word-break:break-all;"></div>`;
+        return `<div class="pack-card jump-card"><div class="pack-hd" style="color:#ffd166;"><span style="display:inline-flex;align-items:center;gap:5px;">${ICON_LOCATE(13)}<span>楼层直达跳转</span></span><span>${total > 0 ? `共 #0~#${maxIdx}楼` : '未打开聊天'}</span></div><div class="pack-range"><span>跳至 #</span><input class="pack-num" type="number" id="jump-floor-inp" min="0" max="${maxIdx}" placeholder="楼号"><button class="feb-btn gold" id="jump-floor-go" style="padding:4px 10px;">跳转</button><button class="feb-btn" id="jump-top">最顶 #0</button><button class="feb-btn" id="jump-mid">中间</button><button class="feb-btn" id="jump-end">最新</button></div></div><div class="pack-card" id="hide-floor-card"><div class="pack-hd"><span style="display:inline-flex;align-items:center;gap:5px;">${ICON_EYE_OFF(13)}<span>隐藏楼层</span></span><span id="hide-floor-stat" style="font-size:11px;font-weight:400;color:#c9dcf8;">${hideStatText}</span></div>${hideListHtml}<div class="pack-range"><span>从 #</span><input class="pack-num" type="number" inputmode="numeric" id="hide-from" min="0" max="${maxIdx}" placeholder="0" value="${esc(hideFloorDraft.from)}"><span>到 #</span><input class="pack-num" type="number" inputmode="numeric" id="hide-to" min="0" max="${maxIdx}" placeholder="${maxIdx}" value="${esc(hideFloorDraft.to)}"><span>楼</span></div><div class="pack-quick"><button type="button" class="feb-btn on" id="hide-do-btn" style="padding:4px 11px;">隐藏</button><button type="button" class="feb-btn" id="hide-undo-btn" style="padding:4px 11px;">取消隐藏</button><button type="button" class="feb-btn" id="hide-all-btn" style="padding:4px 11px;background:rgba(68,176,134,.32);border-color:rgba(110,215,170,.6);">全部显示</button></div><div class="pack-quick" style="align-items:center;"><span style="font-size:11px;color:#b8c7e0;">快捷：</span><button type="button" class="feb-btn" id="hide-keep-10" style="padding:3px 9px;border-radius:10px;">留近 10 楼</button><button type="button" class="feb-btn" id="hide-keep-20" style="padding:3px 9px;border-radius:10px;">留近 20 楼</button></div><div class="pack-tip">只对 AI 隐藏（等同 /hide），不删聊天记录，随时可点「全部显示」恢复。</div></div>`;
     }
 
     function render() {
@@ -1867,19 +2366,27 @@ function openSkinModal() {
         const isImgCat = curCat && (curCat.name.includes('表情') || curCat.name.toLowerCase().includes('emoji') || curCat.name.toLowerCase().includes('pic'));
         const isMemoryCat = curCat && (curCat.id === 'cat_memory' || curCat.name === '回忆');
         const isPackCat = curCat && (curCat.id === 'cat_pack' || curCat.name === '楼层/摘要');
+        const visibleSubs = (curCat?.subs || []).filter(sub =>
+            !isPackCat ||
+            (sub.id !== 'sub_pack_story' && sub.id !== 'sub_pack_summary') ||
+            s.items.some(it => it.catId === curCat.id && it.subId === sub.id)
+        );
+        if (isPackCat && s.activeSubId && !visibleSubs.some(sub => sub.id === s.activeSubId)) {
+            s.activeSubId = '';
+        }
         const ai = s.items.filter(i => i.catId === s.activeCatId && (!s.activeSubId || i.subId === s.activeSubId));
         const th = s.categories.map(c => `<div class="tab ${c.id === s.activeCatId ? 'on' : ''}" data-c="${c.id}">${esc(c.name)}${em && c.id !== 'cat_memory' && c.id !== 'cat_pack' && s.categories.length > 1 ? `<span class="t-del" data-dc="${c.id}">×</span>` : ''}</div>`).join('');
         const wrapOn = Boolean(s.stickerWrap?.enabled);
         const wrapSwitchHtml = isImgCat
             ? `<div style="margin-left:auto;display:inline-flex;align-items:center;gap:3px;flex-shrink:0;"><button class="feb-btn ${wrapOn ? 'gold' : ''}" id="tog-bqb-wrap" style="padding:2px 7px;font-size:10px;border-radius:10px;" title="切换点击表情包时的发送格式">${wrapOn ? '“&lt;bqb&gt;”包裹' : '原样发送'}</button><button class="feb-btn" id="cfg-bqb-wrap" style="padding:2px 5px;font-size:10px;border-radius:10px;" title="自定义包裹标签">${ICON_EDIT(10)}</button></div>`
             : '';
-        let subBarHtml = ((curCat && curCat.subs.length > 0) || isImgCat)
-            ? `<div class="sub-tabs" style="align-items:center;"><div class="sub-tab ${!s.activeSubId ? 'on' : ''}" data-sc="">全部</div>${(curCat?.subs || []).map(sub => `<div class="sub-tab ${s.activeSubId === sub.id ? 'on' : ''}" data-sc="${sub.id}">${esc(sub.name)}${em ? `<span class="st-del" data-ds="${sub.id}">×</span>` : ''}</div>`).join('')}<button class="feb-btn" id="add-sub-inline" style="padding:1px 6px;font-size:11px;border-radius:10px;">+</button>${wrapSwitchHtml}</div>`
+        let subBarHtml = ((curCat && visibleSubs.length > 0) || isImgCat)
+            ? `<div class="sub-tabs" style="align-items:center;"><div class="sub-tab ${!s.activeSubId ? 'on' : ''}" data-sc="">全部</div>${visibleSubs.map(sub => `<div class="sub-tab ${s.activeSubId === sub.id ? 'on' : ''}" data-sc="${sub.id}">${esc(sub.name)}${em ? `<span class="st-del" data-ds="${sub.id}">×</span>` : ''}</div>`).join('')}<button class="feb-btn" id="add-sub-inline" style="padding:1px 6px;font-size:11px;border-radius:10px;">+</button>${wrapSwitchHtml}</div>`
             : '';
-        const packPanelHtml = isPackCat ? buildPackConsoleHtml() : '';
+        const packPanelHtml = isPackCat ? buildFloorConsoleHtml() : '';
         let bh = '';
         if (ai.length === 0) {
-            bh = isPackCat ? `${packPanelHtml}<div class="empty" style="padding:10px 5px;">这里还没有打包卡片，选好楼层点上方按钮就会生成普通卡片哦</div>`
+            bh = isPackCat ? packPanelHtml
                 : (isMemoryCat ? '<div class="empty">还没有收藏回忆，去酒馆消息右上角点小铅笔旁的金色书签试试吧</div>' : '<div class="empty">空的，点上方「+ 添加」存入内容</div>');
         } else if (isImgCat) {
             bh = `<div class="img-section"><div class="img-row">${ai.map(i => `<div class="feb-item img" data-i="${i.id}"><div class="img-corner-acts"><button class="img-mini-btn" title="编辑" data-a="ed">${ICON_EDIT(11)}</button><button class="img-mini-btn" title="删除" data-a="del">${ICON_DEL(11)}</button></div><img src="${esc(getImgSrc(i.content))}" referrerpolicy="no-referrer" loading="lazy"><div class="lbl">${esc(i.label?.trim() || '表情')}</div></div>`).join('')}</div></div>`;
@@ -1891,7 +2398,7 @@ function openSkinModal() {
                 const timeTag = (metaLeft || subTag) ? `<div class="time-tag"><span>${metaLeft}</span>${subTag}</div>` : '';
                 const insBtn = i.content ? `<button class="i-btn ins" title="填入酒馆输入框" data-a="ins">${ICON_INS(13)}</button><button class="i-btn cpy cpy-pill" title="复制到手机剪贴板" data-a="copy">${ICON_COPY(12)}<span>复制</span></button>` : '';
                 const imgGenBtn = (isMemoryCat && i.content) ? `<button class="i-btn img-gen" data-a="diy">${ICON_IMG(12)}<span>存图</span></button>` : '';
-                const phoneGenBtn = i.phoneHtml ? `<button class="i-btn phone-gen" data-a="pimg">${ICON_PHONE(12)}<span>长截屏</span></button>` : '';
+                const phoneGenBtn = i.phoneHtml ? `<button class="i-btn phone-gen" data-a="pimg">${ICON_PHONE(12)}<span>长截屏</span></button><button class="i-btn" style="background:rgba(70,195,155,.26);border-color:rgba(120,235,195,.55);text-shadow:var(--feb-shd);" data-a="phtml">${ICON_HTML_FILE(12)}<span>存网页</span></button>` : '';
                 const zoomPhoneBtn = isPhoneOnly ? `<button class="i-btn img-gen" data-a="zoom">${ICON_ZOOM(12)}<span>大屏</span></button>` : '';
                 return `<div class="feb-item txt" data-i="${i.id}"><div class="tool"><div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">${insBtn}${imgGenBtn}${phoneGenBtn}${zoomPhoneBtn}</div><div style="display:flex;gap:4px"><button class="i-btn del-sub" title="删除" data-a="del">${ICON_DEL(13)}</button><button class="i-btn ed" title="编辑" data-a="ed">${ICON_EDIT(13)}</button></div></div>${timeTag}${(!isPhoneOnly && displayTxt) ? `<div class="lbl">${esc(displayTxt)}</div>` : ''}${i.phoneHtml ? `<div class="mem-phone-tag"><span>渲染小手机（框内可滑）</span></div><div class="mem-phone-box">${buildPhoneIframeHtml(i.phoneHtml, false)}</div>` : ''}</div>`;
             }).join('')}</div>`;
@@ -1944,8 +2451,7 @@ function openSkinModal() {
         p.querySelectorAll('.feb-btn[data-tdel]').forEach(b => { b.onclick = e => { e.stopPropagation(); if (confirm('彻底删除无法恢复，确定吗？')) { s.trash.splice(b.dataset.tdel, 1); save(); renderTrash(p); } }; });
         p.querySelectorAll('.feb-btn[data-tres]').forEach(b => { b.onclick = e => { e.stopPropagation(); const item = s.trash.splice(b.dataset.tres, 1)[0]; restoreFromTrash(item); save(); renderTrash(p); showToast(item?.isSkin ? '已恢复到常用皮肤' : '已恢复条目'); }; });
     }
-
-    function bind(p) {
+function bind(p) {
         const curCat = s.categories.find(c => c.id === s.activeCatId);
         p.querySelector('#eye-hide').onclick = hideToEye; p.querySelector('#cls').onclick = hideToEye; p.querySelector('#tog-ed').onclick = () => { em = !em; render(); };
         p.querySelector('#add-i').onclick = () => openEditModal(null); p.querySelector('#add-sc').onclick = () => addSubCategory(curCat);
@@ -1988,14 +2494,57 @@ function openSkinModal() {
             p.querySelector('#jump-end')?.addEventListener('click', () => { const m = getMaxIdx(); jumpInp.value = m; jumpFloorStayOpen(m); });
         }
 
-        const stInp = p.querySelector('#pack-start'), edInp = p.querySelector('#pack-end');
-        if (stInp && edInp) {
-            const getMaxIdx = () => Math.max(0, (window.SillyTavern?.getContext?.()?.chat?.length || 1) - 1);
-            p.querySelector('#pq-next')?.addEventListener('click', () => { const m = getMaxIdx(), last = s.packProgress[getCurrentChatKey()]; stInp.value = (typeof last === 'number' && last < m) ? (last + 1) : Math.max(1, m - 19); edInp.value = m; });
-            p.querySelector('#pq-20')?.addEventListener('click', () => { const m = getMaxIdx(); stInp.value = Math.max(1, m - 19); edInp.value = m; });
-            p.querySelector('#pq-50')?.addEventListener('click', () => { const m = getMaxIdx(); stInp.value = Math.max(1, m - 49); edInp.value = m; });
-            p.querySelector('#pack-btn-story')?.addEventListener('click', () => runPackToCard('story', stInp.value, edInp.value));
-            p.querySelector('#pack-btn-summary')?.addEventListener('click', () => runPackToCard('summary', stInp.value, edInp.value));
+        const hideFromInp = p.querySelector('#hide-from'), hideToInp = p.querySelector('#hide-to');
+        if (hideFromInp && hideToInp) {
+            hideFromInp.addEventListener('input', () => { hideFloorDraft.from = hideFromInp.value; });
+            hideToInp.addEventListener('input', () => { hideFloorDraft.to = hideToInp.value; });
+            const applyHideRange = (shouldHide) => {
+                let a = parseFloorNum(hideFromInp.value), b = parseFloorNum(hideToInp.value);
+                if (a === null && b === null) { showToast('请先填写楼层号'); return; }
+                if (a === null) a = b;
+                if (b === null) b = a;
+                let lo = Math.min(a, b), hi = Math.max(a, b);
+                const chat = window.SillyTavern?.getContext?.()?.chat;
+                if (!Array.isArray(chat) || chat.length === 0) { showToast('未打开聊天或没有楼层'); return; }
+                const maxIdx = chat.length - 1;
+                if (lo > maxIdx || hi < 0) { showToast(`当前只有 #0~#${maxIdx} 楼`); return; }
+                lo = Math.max(0, lo); hi = Math.min(maxIdx, hi);
+                const lbl = lo === hi ? `#${lo}` : `#${lo}~#${hi}`;
+                runHideFloorActions([{ lo, hi, hide: shouldHide }], (changed) => {
+                    if (changed === 0) return shouldHide ? `${lbl} 楼本来就已隐藏` : `${lbl} 楼本来就是显示的`;
+                    return shouldHide ? `已隐藏 ${lbl} 楼` : `已恢复显示 ${lbl} 楼`;
+                });
+            };
+            const applyKeepRecent = (keepCount) => {
+                const chat = window.SillyTavern?.getContext?.()?.chat;
+                if (!Array.isArray(chat) || chat.length === 0) { showToast('未打开聊天或没有楼层'); return; }
+                const maxIdx = chat.length - 1;
+                const keepStart = Math.max(0, chat.length - keepCount);
+                if (keepStart === 0) {
+                    runHideFloorActions([{ lo: 0, hi: maxIdx, hide: false }], () => `当前共 ${chat.length} 楼，已全部保持显示`);
+                    return;
+                }
+                hideFloorDraft = { from: '0', to: String(keepStart - 1) };
+                hideFromInp.value = hideFloorDraft.from;
+                hideToInp.value = hideFloorDraft.to;
+                runHideFloorActions(
+                    [{ lo: 0, hi: keepStart - 1, hide: true }, { lo: keepStart, hi: maxIdx, hide: false }],
+                    () => `已留近 ${keepCount} 楼（隐藏 #0~#${keepStart - 1}）`
+                );
+            };
+            hideFromInp.addEventListener('keydown', e => { if (e.key === 'Enter') applyHideRange(true); });
+            hideToInp.addEventListener('keydown', e => { if (e.key === 'Enter') applyHideRange(true); });
+            p.querySelector('#hide-do-btn')?.addEventListener('click', () => applyHideRange(true));
+            p.querySelector('#hide-undo-btn')?.addEventListener('click', () => applyHideRange(false));
+            p.querySelector('#hide-all-btn')?.addEventListener('click', () => {
+                const chat = window.SillyTavern?.getContext?.()?.chat;
+                if (!Array.isArray(chat) || chat.length === 0) { showToast('未打开聊天或没有楼层'); return; }
+                runHideFloorActions([{ lo: 0, hi: chat.length - 1, hide: false }], (changed) => {
+                    return changed > 0 ? `已全部显示（恢复了 ${changed} 楼）` : '当前没有被隐藏的楼层';
+                });
+            });
+            p.querySelector('#hide-keep-10')?.addEventListener('click', () => applyKeepRecent(10));
+            p.querySelector('#hide-keep-20')?.addEventListener('click', () => applyKeepRecent(20));
         }
 
         p.querySelectorAll('.tab').forEach(t => {
@@ -2023,6 +2572,16 @@ function openSkinModal() {
                     else if (a === 'copy') { copyToMobileClipboard(it.content); flashBtn(c, '.i-btn.cpy', `${ICON_CHECK(12)}<span>已复制</span>`, `${ICON_COPY(12)}<span>复制</span>`); showToast('已复制到剪贴板'); }
                     else if (a === 'diy') openDiyModal(it);
                     else if (a === 'pimg') exportRenderedPhoneImage(it.phoneHtml);
+                    else if (a === 'phtml') {
+                        if (ab.dataset.packing === '1' || !it.phoneHtml) return;
+                        ab.dataset.packing = '1';
+                        const origHtml = ab.innerHTML;
+                        ab.textContent = '打包中…';
+                        ab.style.opacity = '0.65';
+                        exportPhoneHtmlPacked(it.phoneHtml, it)
+                            .catch(err => { console.error('[折纸集] 存网页失败:', err); showToast('存网页失败，请重试'); })
+                            .finally(() => { ab.dataset.packing = ''; ab.innerHTML = origHtml; ab.style.opacity = ''; });
+                    }
                     else if (a === 'zoom') openItemPreview(it);
                     else if (a === 'ed') openEditModal(it.id);
                     else if (a === 'del') { s.items = s.items.filter(x => x.id !== it.id); it.delTime = getNow(); s.trash.push(it); save(); render(); showToast('', it.id); }
