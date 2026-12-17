@@ -1597,7 +1597,113 @@ function openSkinModal() {
 
     function init() {
         if (document.getElementById('eye-float')) return;
-        const o = document.createElement('div'); o.id = 'ov'; o.innerHTML = '<div id="panel"></div>'; document.body.appendChild(o); isolateEvents(document.getElementById('panel'));
+        const o = document.createElement('div'); o.id = 'ov'; o.innerHTML = '<div id="panel"></div>'; document.body.appendChild(o);
+        const panel = document.getElementById('panel');
+        isolateEvents(panel);
+
+        // === 自动记住面板内各处滑动位置，防止重画弹回 ===
+        if (panel) {
+            let lastCatId = s.activeCatId, lastSubId = s.activeSubId || '', lastCv = typeof cv !== 'undefined' ? cv : '';
+            const scrollMem = new Map();
+            let topHKey = null, isRestoring = false, restoreRaf = 0;
+
+            const getNormCls = (el) => typeof el.className === 'string'
+                ? el.className.trim().split(/\s+/).filter(c => c && c !== 'on' && c !== 'active' && c !== 'selected').sort().join(' ')
+                : '';
+            const getElKey = (el) => {
+                if (el === panel) return '::PANEL::';
+                if (el.id) return 'ID::' + el.id;
+                const tag = el.tagName, cls = getNormCls(el);
+                let idx = 0;
+                const all = panel.getElementsByTagName(tag);
+                for (let i = 0; i < all.length; i++) {
+                    if (all[i] === el) break;
+                    if (getNormCls(all[i]) === cls) idx++;
+                }
+                return `${tag}::${cls}::${idx}`;
+            };
+            const findElByKey = (key) => {
+                if (key === '::PANEL::') return panel;
+                if (key.startsWith('ID::')) {
+                    const f = document.getElementById(key.slice(4));
+                    return (f && panel.contains(f)) ? f : null;
+                }
+                const [tag, cls, idxStr] = key.split('::');
+                const targetIdx = Number(idxStr) || 0;
+                const all = panel.getElementsByTagName(tag);
+                let idx = 0;
+                for (let i = 0; i < all.length; i++) {
+                    if (getNormCls(all[i]) === cls) {
+                        if (idx === targetIdx) return all[i];
+                        idx++;
+                    }
+                }
+                return null;
+            };
+            const findTopHKey = () => {
+                const all = panel.querySelectorAll('*');
+                for (let i = 0; i < all.length; i++) {
+                    const x = all[i];
+                    if (x.scrollWidth > x.clientWidth + 2) {
+                        const ox = getComputedStyle(x).overflowX;
+                        if (ox === 'auto' || ox === 'scroll') return getElKey(x);
+                    }
+                }
+                return null;
+            };
+            const applySavedScrolls = () => {
+                scrollMem.forEach((pos, key) => {
+                    const el = findElByKey(key);
+                    if (!el) return;
+                    const prevBeh = el.style.scrollBehavior;
+                    el.style.scrollBehavior = 'auto';
+                    if (pos.l > 0 && el.scrollLeft !== pos.l) el.scrollLeft = pos.l;
+                    if (pos.t > 0 && el.scrollTop !== pos.t) el.scrollTop = pos.t;
+                    el.style.scrollBehavior = prevBeh;
+                });
+            };
+
+            panel.addEventListener('scroll', (e) => {
+                if (isRestoring) return;
+                const el = e.target;
+                if (!el || el.nodeType !== 1 || !panel.contains(el)) return;
+                const key = getElKey(el);
+                scrollMem.set(key, { l: el.scrollLeft, t: el.scrollTop });
+                if (el.scrollWidth > el.clientWidth + 2) {
+                    const thk = findTopHKey();
+                    if (thk) topHKey = thk;
+                }
+            }, { capture: true, passive: true });
+
+            const panelObserver = new MutationObserver(() => {
+                const curCat = s.activeCatId, curSub = s.activeSubId || '', curCv = typeof cv !== 'undefined' ? cv : '';
+                const catChanged = curCat !== lastCatId || curCv !== lastCv;
+                const subChanged = !catChanged && curSub !== lastSubId;
+                lastCatId = curCat; lastSubId = curSub; lastCv = curCv;
+
+                if (catChanged) {
+                    const keep = (topHKey && scrollMem.has(topHKey)) ? scrollMem.get(topHKey) : null;
+                    scrollMem.clear();
+                    if (keep && keep.l > 0) scrollMem.set(topHKey, { l: keep.l, t: 0 });
+                } else if (subChanged) {
+                    scrollMem.forEach((pos, key) => {
+                        if (pos.t > 0) scrollMem.set(key, { l: pos.l, t: 0 });
+                    });
+                }
+
+                if (!o.classList.contains('open') || scrollMem.size === 0) return;
+                isRestoring = true;
+                applySavedScrolls();
+                if (restoreRaf) cancelAnimationFrame(restoreRaf);
+                restoreRaf = requestAnimationFrame(() => {
+                    applySavedScrolls();
+                    restoreRaf = 0;
+                    isRestoring = false;
+                });
+            });
+            panelObserver.observe(panel, { childList: true, subtree: true });
+        }
+
         const prev = document.createElement('div'); prev.id = 'prev';
         prev.innerHTML = `<div id="prev-c"><div id="prev-body"><div id="prev-t"></div><div id="prev-phone-wrap" style="display:none;"></div></div><div class="f-foot"><button class="feb-btn" id="prev-x">关闭</button><button class="feb-btn" id="prev-ed">${ICON_EDIT(12)} 编辑</button><button class="feb-btn" id="prev-copy">${ICON_COPY(12)} 复制</button><button class="feb-btn on" id="prev-phone-img" style="display:none;">${ICON_PHONE(12)} 长截屏</button><button class="feb-btn" id="prev-diy">${ICON_IMG(12)} 存图</button><button class="feb-btn on" id="prev-i">${ICON_INS(12)} 填入</button></div></div>`;
         document.body.appendChild(prev); isolateEvents(prev);
