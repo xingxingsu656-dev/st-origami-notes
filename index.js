@@ -1631,29 +1631,51 @@ function openItemPreview(it) {
         document.getElementById('prev')?.classList.add('open');
     }
 
-    function parseBatchEntries(rawText, isImgMode) {
-        const lines = String(rawText || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        function parseBatchEntries(rawText, isImgMode) {
+        const prepared = String(rawText || '').replace(/["'”’]\s*[,，]\s*["'“‘]/g, '\n');
+        const lines = prepared.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
         const results = [];
-        const urlRe = /(https?:\/\/[^\s"'<>)\],，。]+|[a-z0-9_-]{3,32}\.(?:jpg|jpeg|png|gif|webp))/ig;
+        const urlRe = /(https?:\/\/[^\s"'<>)\],，。]+|[a-z0-9][a-z0-9_-]{2,31}\.(?:jpg|jpeg|png|gif|webp))/ig;
+        const jsonMetaKeyRe = /^["'“‘]?(?:usage_rule|format|rule|rules|description|note|prompt|title|name|type)["'”’]?\s*:/i;
         const cleanLabel = (str) => String(str || '')
-            .replace(/<\/?bqb>/ig, '')
-            .replace(/^["'“”‘’【\[（(,，、:：\-\|｜\s]+/g, '')
-            .replace(/["'“”‘’】\]）),，、:：\-\|｜\s]+$/g, '')
+            .replace(/<\/?(?:bqb|meme)>/ig, '')
+            .replace(/^["'“”‘’\[\]{},，、:：\-\|｜\s]+/g, '')
+            .replace(/["'“”‘’\[\]{},，、:：\-\|｜\s]+$/g, '')
             .trim();
-        const cleanLink = (token) => String(token || '')
-            .trim()
-            .replace(/^["'“”‘’]+|["'“”‘’,，]+$/g, '');
+        const cleanLink = (token) => String(token || '').trim().replace(/^["'“”‘’]+|["'“”‘’,，]+$/g, '');
+        const takeBefore = (raw) => {
+            const s0 = String(raw || '');
+            return /["'“”‘’\[\]{}]/.test(s0) ? s0.replace(/^[\s\S]*["'“”‘’\[\]{}]/, '') : s0.replace(/^[\s\S]*[,，:：]/, '');
+        };
+        const takeAfter = (raw) => {
+            const s0 = String(raw || '');
+            return /["'“”‘’\[\]{}]/.test(s0) ? s0.replace(/["'“”‘’\[\]{}].*$/, '') : s0.replace(/[,，:：].*$/, '');
+        };
+        const makeEntry = (beforeRaw, token, afterRaw) => {
+            const before = cleanLabel(takeBefore(beforeRaw));
+            const after = cleanLabel(takeAfter(afterRaw));
+            const lbl = (before || after || '').replace(/_+$/, '');
+            const isFullUrl = /^https?:\/\//i.test(token);
+            const finalContent = (isImgMode && !isFullUrl)
+                ? (before ? before + token : (after ? after + token : token))
+                : token;
+            return { label: lbl, content: finalContent };
+        };
+
         for (const line of lines) {
+            if (isImgMode && jsonMetaKeyRe.test(line)) continue;
             const matches = [...line.matchAll(urlRe)];
             if (matches.length === 1) {
-                const token = cleanLink(matches[0][0]);
-                const idx = matches[0].index ?? 0;
-                const before = cleanLabel(line.slice(0, idx));
-                const after = cleanLabel(line.slice(idx + matches[0][0].length));
-                const lbl = before || after || '';
-                results.push({ label: lbl, content: token });
+                const token = cleanLink(matches[0][0]), idx = matches[0].index ?? 0;
+                results.push(makeEntry(line.slice(0, idx), token, line.slice(idx + matches[0][0].length)));
             } else if (matches.length > 1) {
-                matches.forEach(m => results.push({ label: '', content: cleanLink(m[0]) }));
+                let prevEnd = 0;
+                matches.forEach((m, i) => {
+                    const token = cleanLink(m[0]), idx = m.index ?? 0;
+                    const nextStart = i < matches.length - 1 ? (matches[i + 1].index ?? line.length) : line.length;
+                    results.push(makeEntry(line.slice(prevEnd, idx), token, line.slice(idx + m[0].length, nextStart)));
+                    prevEnd = idx + m[0].length;
+                });
             } else if (!isImgMode) {
                 const cleaned = cleanLabel(line);
                 if (cleaned) results.push({ label: '', content: cleaned });
@@ -1661,6 +1683,7 @@ function openItemPreview(it) {
         }
         return results;
     }
+
 
     function openEditModal(itemId = null) {
         const modal = document.getElementById('edit-modal'); if (!modal) return;
