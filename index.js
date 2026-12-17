@@ -917,32 +917,6 @@
         else if (eyeIdleTimer) { clearTimeout(eyeIdleTimer); eyeIdleTimer = null; }
     }
 
-    function setEyeStyle(eyeFloat, visible) {
-        if (!eyeFloat) return;
-        const skinUrl = getImgSrc(s.floatSkin?.url || '');
-        const hasCustom = Boolean(skinUrl);
-        const sz = Math.min(Math.max(32, Number(s.floatSkin?.size) || 50), 100);
-        const borderless = hasCustom && (s.floatSkin?.borderless !== false);
-        let side = 'right';
-        let y = Math.max(80, Math.round(window.innerHeight * 0.62));
-        if (s.eyePosV2) {
-            if (s.eyePosV2.side === 'left' || s.eyePosV2.side === 'right') side = s.eyePosV2.side;
-            else if (Number.isFinite(s.eyePosV2.x)) side = s.eyePosV2.x < window.innerWidth / 2 ? 'left' : 'right';
-            if (Number.isFinite(s.eyePosV2.y)) y = s.eyePosV2.y;
-        }
-        const maxY = Math.max(50, window.innerHeight - sz - 12);
-        y = Math.min(Math.max(50, y), maxY);
-        s.eyePosV2 = { side, y };
-        const edgeCss = side === 'left' ? `left:0px !important; right:auto !important;` : `right:0px !important; left:auto !important;`;
-        const posCss = `${edgeCss} top:${y}px !important; bottom:auto !important;`;
-        eyeFloat.innerHTML = hasCustom
-            ? `<img src="${esc(skinUrl)}" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:contain;pointer-events:none;display:block;border-radius:${borderless ? '10px' : '50%'};" />`
-            : getEyeHideSvg(Math.round(sz * 0.48));
-        const lookCss = hasCustom
-            ? (borderless
-                ? `border-radius:10px !important; background:transparent !important; border:none !important; box-shadow:none !important; filter:drop-shadow(0 3px 8px rgba(0,0,0,0.6)) !important;`
-                : `border-radius:50% !important; background:rgba(20,22,30,0.66) !important; border:1px solid rgba(255,255,255,0.26) !important; box-shadow:0 4px 14px rgba(0,0,0,0.5) !important; filter:none !important; overflow:hidden !important;`)
-            : `border-radius:50% !important; background:rgba(20,22,30,0.62) !important; backdrop-filter:blur(6px) 
 
     function applyPanelRect(p) {
         const maxW = Math.max(210, window.innerWidth - 12), maxH = Math.max(220, window.innerHeight - 16);
