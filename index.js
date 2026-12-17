@@ -201,12 +201,11 @@
                 activeCatId: 'cat_memory', activeSubId: '',
                 categories: [
                     { id: 'cat_memory', name: '回忆', subs: [] },
-                    { id: 'cat_pack', name: '楼层/摘要', subs: [{ id: 'sub_pack_story', name: '正文内容打包' }, { id: 'sub_pack_summary', name: '摘要内容打包' }] },
+                    { id: 'cat_pack', name: '楼层', subs: [] },
                     { id: 'cat_emoji', name: '表情包', subs: [{ id: 'sub_happy', name: '开心' }, { id: 'sub_sad', name: '难过' }, { id: 'sub_super', name: '超级' }] },
-                    { id: 'cat_kaomoji', name: '颜文字', subs: [] },
-                    { id: 'cat_cmd', name: '常用指令', subs: [] }
+                    { id: 'cat_cmd', name: '番外指令', subs: [] }
                 ],
-                items: [{ id: 'd1', catId: 'cat_kaomoji', subId: '', label: '委屈', content: '(´；ω；`)', editTime: getNow() }]
+                items: []
             };
         }
         if (!s.trash) s.trash = [];
@@ -218,12 +217,29 @@
             s.floatSkin.saved.unshift({ id: uid('sk'), url: s.floatSkin.url });
         }
         s.paperStyle = Object.assign({}, DEFAULT_PAPER_STYLE, s.paperStyle || {});
+        let needSave = false;
+        if (!s._tabsUpdatedV2) {
+            s.categories.forEach(c => {
+                if (c.id === 'cat_pack' || c.name === '楼层/摘要') c.name = '楼层';
+                if (c.id === 'cat_cmd' || c.name === '常用指令') c.name = '番外指令';
+            });
+            const removedIds = new Set(
+                s.categories.filter(c => c.id === 'cat_kaomoji' || c.name === '颜文字').map(c => c.id)
+            );
+            if (removedIds.size > 0) {
+                s.categories = s.categories.filter(c => !removedIds.has(c.id));
+                s.items = s.items.filter(it => !removedIds.has(it.catId));
+            }
+            s._tabsUpdatedV2 = true;
+            needSave = true;
+        }
         if (!s.categories.some(c => c.id === 'cat_memory' || c.name === '回忆')) s.categories.unshift({ id: 'cat_memory', name: '回忆', subs: [] });
-        if (!s.categories.some(c => c.id === 'cat_pack' || c.name === '楼层/摘要')) s.categories.splice(1, 0, { id: 'cat_pack', name: '楼层/摘要', subs: [{ id: 'sub_pack_story', name: '正文内容打包' }, { id: 'sub_pack_summary', name: '摘要内容打包' }] });
+        if (!s.categories.some(c => c.id === 'cat_pack' || c.name === '楼层' || c.name === '楼层/摘要')) s.categories.splice(1, 0, { id: 'cat_pack', name: '楼层', subs: [] });
         s.categories.forEach(c => { if (!Array.isArray(c.subs)) c.subs = []; });
         if (!s.categories.some(c => c.id === s.activeCatId)) { s.activeCatId = s.categories[0].id; s.activeSubId = ''; }
         const curCat = s.categories.find(c => c.id === s.activeCatId);
         if (s.activeSubId && !curCat?.subs.some(sub => sub.id === s.activeSubId)) s.activeSubId = '';
+        if (needSave) save();
     }
 
     function save() {
@@ -2347,10 +2363,9 @@ function init() {
         const keptSkin = JSON.parse(JSON.stringify(s.floatSkin || { url: '', size: 50, borderless: true, saved: [] }));
         s.categories = [
             { id: 'cat_memory', name: '回忆', subs: [] },
-            { id: 'cat_pack', name: '楼层/摘要', subs: [] },
+            { id: 'cat_pack', name: '楼层', subs: [] },
             { id: 'cat_emoji', name: '表情包', subs: [] },
-            { id: 'cat_kaomoji', name: '颜文字', subs: [] },
-            { id: 'cat_cmd', name: '常用指令', subs: [] }
+            { id: 'cat_cmd', name: '番外指令', subs: [] }
         ];
         s.items = [];
         s.trash = [];
@@ -2372,7 +2387,8 @@ function init() {
         if (!n || !n.trim()) return;
         const ns = { id: uid('sub'), name: n.trim() }; cat.subs.push(ns); s.activeSubId = ns.id; save(); render();
     }
-function buildFloorConsoleHtml() {
+
+    function buildFloorConsoleHtml() {
         const ctx = window.SillyTavern?.getContext?.();
         const chat = Array.isArray(ctx?.chat) ? ctx.chat : null;
         const total = chat ? chat.length : 0;
@@ -2391,7 +2407,7 @@ function buildFloorConsoleHtml() {
         const curCat = s.categories.find(c => c.id === s.activeCatId);
         const isImgCat = curCat && (curCat.name.includes('表情') || curCat.name.toLowerCase().includes('emoji') || curCat.name.toLowerCase().includes('pic'));
         const isMemoryCat = curCat && (curCat.id === 'cat_memory' || curCat.name === '回忆');
-        const isPackCat = curCat && (curCat.id === 'cat_pack' || curCat.name === '楼层/摘要');
+        const isPackCat = curCat && (curCat.id === 'cat_pack' || curCat.name === '楼层' || curCat.name === '楼层/摘要');
         const visibleSubs = (curCat?.subs || []).filter(sub =>
             !isPackCat ||
             (sub.id !== 'sub_pack_story' && sub.id !== 'sub_pack_summary') ||
@@ -2477,7 +2493,8 @@ function buildFloorConsoleHtml() {
         p.querySelectorAll('.feb-btn[data-tdel]').forEach(b => { b.onclick = e => { e.stopPropagation(); if (confirm('彻底删除无法恢复，确定吗？')) { s.trash.splice(b.dataset.tdel, 1); save(); renderTrash(p); } }; });
         p.querySelectorAll('.feb-btn[data-tres]').forEach(b => { b.onclick = e => { e.stopPropagation(); const item = s.trash.splice(b.dataset.tres, 1)[0]; restoreFromTrash(item); save(); renderTrash(p); showToast(item?.isSkin ? '已恢复到常用皮肤' : '已恢复条目'); }; });
     }
-function bind(p) {
+
+    function bind(p) {
         const curCat = s.categories.find(c => c.id === s.activeCatId);
         p.querySelector('#eye-hide').onclick = hideToEye; p.querySelector('#cls').onclick = hideToEye; p.querySelector('#tog-ed').onclick = () => { em = !em; render(); };
         p.querySelector('#add-i').onclick = () => openEditModal(null); p.querySelector('#add-sc').onclick = () => addSubCategory(curCat);
