@@ -873,6 +873,8 @@
     }
 
     function scheduleEyeIdleHide(eyeFloat) {
+                if (s.floatSkin?.pinned) return;
+
         if (!eyeFloat || eyeFloat.style.display === 'none') return;
         if (eyeIdleTimer) clearTimeout(eyeIdleTimer);
         eyeIdleTimer = setTimeout(() => {
@@ -883,13 +885,14 @@
             eyeFloat.style.setProperty('opacity', '0.52', 'important');
         }, 2500);
     }
-    
-    function setEyeStyle(eyeFloat, visible) {
+        function setEyeStyle(eyeFloat, visible) {
         if (!eyeFloat) return;
+        window._febEyeEl = eyeFloat;
         const skinUrl = getImgSrc(s.floatSkin?.url || '');
         const hasCustom = Boolean(skinUrl);
         const sz = Math.min(Math.max(32, Number(s.floatSkin?.size) || 50), 100);
         const borderless = s.floatSkin?.borderless !== false;
+        const pinned = Boolean(s.floatSkin?.pinned);
         let side = 'right';
         let y = Math.max(80, Math.round(window.innerHeight * 0.62));
         if (s.eyePosV2) {
@@ -900,8 +903,19 @@
         const maxY = Math.max(50, window.innerHeight - sz - 12);
         y = Math.min(Math.max(50, y), maxY);
         s.eyePosV2 = { side, y };
-        const edgeCss = side === 'left' ? `left:0px !important; right:auto !important;` : `right:0px !important; left:auto !important;`;
-        const posCss = `${edgeCss} top:${y}px !important; bottom:auto !important;`;
+        let posCss;
+        if (pinned) {
+            const rawX = Number.isFinite(s.floatSkin?.pinPos?.x)
+                ? s.floatSkin.pinPos.x
+                : (side === 'left' ? 18 : Math.max(18, window.innerWidth - sz - 18));
+            const rawY = Number.isFinite(s.floatSkin?.pinPos?.y) ? s.floatSkin.pinPos.y : y;
+            const px = Math.round(Math.min(Math.max(4, rawX), Math.max(4, window.innerWidth - sz - 4)));
+            const py = Math.round(Math.min(Math.max(4, rawY), Math.max(4, window.innerHeight - sz - 4)));
+            posCss = `left:${px}px !important; right:auto !important; top:${py}px !important; bottom:auto !important; opacity:1 !important; transform:none !important;`;
+        } else {
+            const edgeCss = side === 'left' ? `left:0px !important; right:auto !important;` : `right:0px !important; left:auto !important;`;
+            posCss = `${edgeCss} top:${y}px !important; bottom:auto !important;`;
+        }
         eyeFloat.innerHTML = hasCustom
             ? `<img src="${esc(skinUrl)}" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:contain;pointer-events:none;display:block;border-radius:${borderless ? '10px' : '50%'};" />`
             : getEyeHideSvg(Math.round(sz * (borderless ? 0.8 : 0.48)));
@@ -912,12 +926,68 @@
             : (borderless
                 ? `border-radius:0 !important; background:transparent !important; backdrop-filter:none !important; -webkit-backdrop-filter:none !important; border:none !important; box-shadow:none !important; color:rgba(255,255,255,0.96) !important; filter:drop-shadow(0 2px 6px rgba(0,0,0,0.92)) drop-shadow(0 0 6px rgba(72,160,255,0.45)) !important; overflow:visible !important;`
                 : `border-radius:50% !important; background:rgba(20,22,30,0.62) !important; backdrop-filter:blur(6px) !important; -webkit-backdrop-filter:blur(6px) !important; border:1px solid rgba(255,255,255,0.24) !important; color:rgba(255,255,255,0.9) !important; box-shadow:0 3px 12px rgba(0,0,0,0.45) !important; filter:none !important; overflow:hidden !important;`);
-        eyeFloat.style.cssText = `position:fixed !important; ${posCss} width:${sz}px !important; height:${sz}px !important; ${lookCss} display:${visible ? 'flex' : 'none'} !important; align-items:center !important; justify-content:center !important; cursor:grab !important; user-select:none !important; -webkit-tap-highlight-color:transparent !important; touch-action:none !important; z-index:2147483646 !important; transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .28s ease,left .22s ease,right .22s ease !important;`;
-        if (visible) { wakeEye(eyeFloat); scheduleEyeIdleHide(eyeFloat); }
+        eyeFloat.style.cssText = `position:fixed !important; ${posCss} width:${sz}px !important; height:${sz}px !important; ${lookCss} display:${visible ? 'flex' : 'none'} !important; align-items:center !important; justify-content:center !important; cursor:grab !important; user-select:none !important; -webkit-tap-highlight-color:transparent !important; touch-action:none !important; z-index:2147483646 !important; transition:${pinned ? 'none' : 'transform .28s cubic-bezier(.22,1,.36,1),opacity .28s ease,left .22s ease,right .22s ease'} !important;`;
+        if (!eyeFloat.dataset.pinHooked) {
+            eyeFloat.dataset.pinHooked = '1';
+            let pd = false, pmoved = false, sx = 0, sy = 0, ox = 0, oy = 0, pid = null;
+            eyeFloat.addEventListener('pointerdown', e => {
+                if (!s.floatSkin?.pinned) return;
+                e.stopImmediatePropagation();
+                pd = true; pmoved = false; pid = e.pointerId;
+                sx = e.clientX; sy = e.clientY;
+                const r = eyeFloat.getBoundingClientRect();
+                ox = r.left; oy = r.top;
+                eyeFloat.style.setProperty('transition', 'none', 'important');
+                eyeFloat.style.setProperty('opacity', '1', 'important');
+                eyeFloat.style.setProperty('transform', 'none', 'important');
+                eyeFloat.style.setProperty('cursor', 'grabbing', 'important');
+                try { eyeFloat.setPointerCapture(e.pointerId); } catch (_) {}
+            }, true);
+            eyeFloat.addEventListener('pointermove', e => {
+                if (!s.floatSkin?.pinned || !pd || e.pointerId !== pid) return;
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                const dx = e.clientX - sx, dy = e.clientY - sy;
+                if (!pmoved && Math.hypot(dx, dy) < 6) return;
+                pmoved = true;
+                const curSz = eyeFloat.offsetWidth || (Number(s.floatSkin?.size) || 50);
+                const nx = Math.min(Math.max(4, ox + dx), Math.max(4, window.innerWidth - curSz - 4));
+                const ny = Math.min(Math.max(4, oy + dy), Math.max(4, window.innerHeight - curSz - 4));
+                eyeFloat.style.setProperty('left', nx + 'px', 'important');
+                eyeFloat.style.setProperty('right', 'auto', 'important');
+                eyeFloat.style.setProperty('top', ny + 'px', 'important');
+                eyeFloat.style.setProperty('bottom', 'auto', 'important');
+            }, true);
+            const endPinDrag = e => {
+                if (!s.floatSkin?.pinned || !pd || e.pointerId !== pid) return;
+                e.stopImmediatePropagation();
+                pd = false;
+                try { if (eyeFloat.hasPointerCapture(e.pointerId)) eyeFloat.releasePointerCapture(e.pointerId); } catch (_) {}
+                eyeFloat.style.setProperty('cursor', 'grab', 'important');
+                if (!pmoved) {
+                    if (e.type !== 'pointercancel' && typeof openFromEye === 'function') openFromEye();
+                    return;
+                }
+                const curSz = eyeFloat.offsetWidth || (Number(s.floatSkin?.size) || 50);
+                const r = eyeFloat.getBoundingClientRect();
+                const nx = Math.round(Math.min(Math.max(4, r.left), Math.max(4, window.innerWidth - curSz - 4)));
+                const ny = Math.round(Math.min(Math.max(4, r.top), Math.max(4, window.innerHeight - curSz - 4)));
+                s.floatSkin.pinPos = { x: nx, y: ny };
+                s.eyePosV2 = { side: (nx + curSz / 2) < window.innerWidth / 2 ? 'left' : 'right', y: ny };
+                save();
+            };
+            eyeFloat.addEventListener('pointerup', endPinDrag, true);
+            eyeFloat.addEventListener('pointercancel', endPinDrag, true);
+            eyeFloat.addEventListener('click', e => {
+                if (!s.floatSkin?.pinned) return;
+                e.stopImmediatePropagation();
+                e.preventDefault();
+            }, true);
+        }
+        if (visible && !pinned) { wakeEye(eyeFloat); scheduleEyeIdleHide(eyeFloat); }
         else if (eyeIdleTimer) { clearTimeout(eyeIdleTimer); eyeIdleTimer = null; }
     }
-
-
+ 
     function applyPanelRect(p) {
         const maxW = Math.max(210, window.innerWidth - 12), maxH = Math.max(220, window.innerHeight - 16);
         const w = Math.min(Math.max(210, s.panelSize.w || 280), maxW), h = Math.min(Math.max(220, s.panelSize.h || 350), maxH);
@@ -2471,8 +2541,26 @@ function init() {
                 return `<div class="feb-item txt" data-i="${i.id}"><div class="tool"><div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">${insBtn}${imgGenBtn}${phoneGenBtn}${zoomPhoneBtn}</div><div style="display:flex;gap:4px"><button class="i-btn del-sub" title="删除" data-a="del">${ICON_DEL(13)}</button><button class="i-btn ed" title="编辑" data-a="ed">${ICON_EDIT(13)}</button></div></div>${timeTag}${(!isPhoneOnly && displayTxt) ? `<div class="lbl">${esc(displayTxt)}</div>` : ''}${i.phoneHtml ? `<div class="mem-phone-tag"><span>渲染小手机（框内可滑）</span></div><div class="mem-phone-box">${buildPhoneIframeHtml(i.phoneHtml, false)}</div>` : ''}</div>`;
             }).join('')}</div>`;
         }
-        p.innerHTML = `<div class="hd-title-row"><button class="eye-btn" id="eye-hide" title="收起为悬浮球">${EYE_OPEN_SVG}</button><div class="hd-title" id="drag-handle">折纸集</div><button class="close-x" id="cls" title="收起为悬浮球">×</button></div><div class="hd-tools"><button class="feb-btn" id="add-i">+ 添加</button><button class="feb-btn" id="add-sc">+ 子分类</button><button class="feb-btn gold" id="skin-cfg">${ICON_SKIN(12)}<span>皮肤</span></button><button class="feb-btn" id="go-trash">${ICON_TRASH_BIN(12)}<span>回收站</span></button><button class="feb-btn ${em ? 'on' : ''}" id="tog-ed">${em ? '完成' : '管理'}</button></div><div class="tabs">${th}<button class="feb-btn" id="add-c" style="padding:2px 8px;">+</button></div>${subBarHtml}<div class="body">${bh}</div>${em ? `<div class="b-bar"><button class="feb-btn danger" id="reset-all">重置</button><div style="display:flex;gap:4px"><button class="feb-btn" id="exp">导出</button><button class="feb-btn" id="imp">导入</button><input type="file" id="f-inp" accept=".json" style="display:none"></div></div>` : ''}`;
+        p.innerHTML = <div class="hd-title-row"><div style="display:flex;align-items:center;gap:5px;flex-shrink:0;"><button class="eye-btn" id="eye-hide" title="收起为悬浮球">${EYE_OPEN_SVG}</button><button class="eye-btn" id="eye-pin" title="${s.floatSkin?.pinned ? '已钉住悬浮球（点击取消）' : '钉住悬浮球（不自动回弹半隐）'}" style="${s.floatSkin?.pinned ? 'color:#ffd166;border-color:rgba(255,209,102,.82);background:rgba(255,209,102,.2);box-shadow:0 0 8px rgba(255,209,102,.35);' : 'opacity:.78;'}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block;transform:rotate(${s.floatSkin?.pinned ? '0' : '32'}deg);transition:transform .2s;"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg></button></div><div class="hd-title" id="drag-handle">折纸集</div><button class="close-x" id="cls" title="收起为悬浮球">×</button></div><div class="hd-tools"><button class="feb-btn" id="add-i">+ 添加</button><button class="feb-btn" id="add-sc">+ 子分类</button><button class="feb-btn gold" id="skin-cfg">${ICON_SKIN(12)}<span>皮肤</span></button><button class="feb-btn" id="go-trash">${ICON_TRASH_BIN(12)}<span>回收站</span></button><button class="feb-btn ${em ? 'on' : ''}" id="tog-ed">${em ? '完成' : '管理'}</button></div><div class="tabs">${th}<button class="feb-btn" id="add-c" style="padding:2px 8px;">+</button></div>${subBarHtml}<div class="body">${bh}</div>${em ? `<div class="b-bar"><button class="feb-btn danger" id="reset-all">重置</button><div style="display:flex;gap:4px"><button class="feb-btn" id="exp">导出</button><button class="feb-btn" id="imp">导入</button><input type="file" id="f-inp" accept=".json" style="display:none"></div></div>` : ''}`;
         bindDrag(p); bindResize(p); bind(p);
+                p.querySelector('#eye-pin')?.addEventListener('click', () => {
+            if (!s.floatSkin) s.floatSkin = { url: '', size: 50, borderless: true, saved: [] };
+            s.floatSkin.pinned = !s.floatSkin.pinned;
+            if (s.floatSkin.pinned) {
+                const sz = Math.min(Math.max(32, Number(s.floatSkin?.size) || 50), 100);
+                const isLeft = s.eyePosV2?.side === 'left';
+                const py = Number.isFinite(s.eyePosV2?.y) ? s.eyePosV2.y : Math.round(window.innerHeight * 0.5);
+                s.floatSkin.pinPos = {
+                    x: isLeft ? 18 : Math.max(18, window.innerWidth - sz - 18),
+                    y: py
+                };
+            }
+            save();
+            if (window._febEyeEl) setEyeStyle(window._febEyeEl, window._febEyeEl.style.display !== 'none');
+            render();
+            showToast(s.floatSkin.pinned ? '已钉住：不自动回弹半隐，可自由拖动' : '已取消钉住：拖动后自动回弹贴边');
+        });
+
     }
 
     function bindDrag(p) {
